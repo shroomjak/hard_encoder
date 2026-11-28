@@ -9,6 +9,8 @@
 
 #define FULL_TURN_UDEG  360000000LL
 #define HALF_TURN_UDEG  180000000LL
+#define PC_SYNC_OMEGA_SCALE 65536LL
+
 
 void pc_sync_reset_all(pc_head_sync_t state[ENCODER_MAX_ID + 1])
 {
@@ -17,37 +19,100 @@ void pc_sync_reset_all(pc_head_sync_t state[ENCODER_MAX_ID + 1])
     }
 }
 
-uint32_t pc_sync_compensate_udeg(pc_head_sync_t *st, uint32_t raw_udeg,
-                                 uint64_t snap_wire_us, int32_t age_us)
+static void pc_sync_clear_window(pc_head_sync_t *st)
+{
+    st->omega_pos = 0U;
+    st->omega_count = 0U;
+    st->omega_sum_q16 = 0;
+}
+
+static int64_t pc_sync_div_round(int64_t num, int64_t den)
+{
+    return (num >= 0)
+        ? (num + den / 2) / den
+        : (num - den / 2) / den;
+}
+
+uint32_t pc_sync_compensate_udeg(pc_head_sync_t *st,
+                                uint32_t raw_udeg,
+                                uint64_t snap_wire_us,
+                                int32_t age_us,
+                                uint32_t k)
 {
     if (!st || raw_udeg >= (uint32_t)FULL_TURN_UDEG) {
         return PC_ANGLE_INVALID;
     }
 
-    const bool age_valid = (age_us >= PC_SYNC_MIN_AGE_US && age_us <= PC_SYNC_MAX_AGE_US);
-    const int64_t exp_us = age_valid
-        ? ((int64_t)snap_wire_us - (int64_t)age_us)
-        : (int64_t)snap_wire_us;
+    if (k == 0U) {
+        k = 1U;
+    } else if (k > PC_SYNC_MAX_K) {
+        k = PC_SYNC_MAX_K;
+    }
 
+    if (st->omega_k != k) {
+        pc_sync_clear_window(st);
+        st->omega_k = k;
+    }
+
+    if (age_us < PC_SYNC_MIN_AGE_US || age_us > PC_SYNC_MAX_AGE_US) {
+        pc_sync_clear_window(st);
+        st->valid = false;
+        return raw_udeg;
+    }
+
+    const int64_t exp_us = (int64_t)snap_wire_us - (int64_t)age_us;
     uint32_t out_udeg = raw_udeg;
-    if (st->valid && age_valid) {
+
+    if (st->valid) {
         const int64_t dt_us = exp_us - st->prev_exp_us;
-        if (dt_us >= PC_SYNC_MIN_DT_US && dt_us <= PC_SYNC_MAX_DT_US) {
-            int64_t d_udeg = (int64_t)raw_udeg - (int64_t)st->prev_raw_udeg;
+
+        if (dt_us > 0 && dt_us >= PC_SYNC_MIN_DT_US &&
+            dt_us <= PC_SYNC_MAX_DT_US) {
+            int64_t d_udeg = (int64_t)raw_udeg -
+                             (int64_t)st->prev_raw_udeg;
+
             if (d_udeg > HALF_TURN_UDEG) {
                 d_udeg -= FULL_TURN_UDEG;
             } else if (d_udeg < -HALF_TURN_UDEG) {
                 d_udeg += FULL_TURN_UDEG;
             }
-            const int64_t num = d_udeg * (int64_t)age_us;
-            const int64_t corr = (num >= 0)
-                ? ((num + dt_us / 2) / dt_us)
-                : ((num - dt_us / 2) / dt_us);
+
+            /* Скорость в мкград/мкс, умноженная на 2^16. */
+            const int64_t omega = pc_sync_div_round(
+                d_udeg * PC_SYNC_OMEGA_SCALE, dt_us);
+
+            const uint32_t pos = st->omega_pos;
+            if (st->omega_count == k) {
+                st->omega_sum_q16 -= st->omega_q16[pos];
+            } else {
+                ++st->omega_count;
+            }
+
+            st->omega_q16[pos] = omega;
+            st->omega_sum_q16 += omega;
+            st->omega_pos = (pos + 1U == k) ? 0U : pos + 1U;
+
+            int64_t corr;
+            if (k == 1U) {
+                /* Исходный расчёт без округления скорости. */
+                corr = pc_sync_div_round(d_udeg * (int64_t)age_us, dt_us);
+            } else {
+                const int64_t den = PC_SYNC_OMEGA_SCALE *
+                                    (int64_t)st->omega_count;
+                const int64_t sum = st->omega_sum_q16;
+
+                /* Делим до умножения, чтобы не переполнить int64_t. */
+                corr = (sum / den) * (int64_t)age_us +
+                       pc_sync_div_round((sum % den) * (int64_t)age_us, den);
+            }
+
             int64_t sync = ((int64_t)raw_udeg + corr) % FULL_TURN_UDEG;
             if (sync < 0) {
                 sync += FULL_TURN_UDEG;
             }
             out_udeg = (uint32_t)sync;
+        } else {
+            pc_sync_clear_window(st);
         }
     }
 

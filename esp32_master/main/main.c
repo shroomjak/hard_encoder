@@ -67,6 +67,8 @@ typedef struct {
     uint32_t  period_us; /* 0 = автоматический выбор (10 мс для 1..3 головок, 11 мс для 4) */
 } bus_msg_t;
 
+
+const uint32_t sync_k = 8U;
 static const char *TAG = "encoder";
 static QueueHandle_t commands;
 static TaskHandle_t bus_task_handle;
@@ -79,7 +81,7 @@ static uint32_t requested_period_us, active_period_us;
 static uint32_t choose_poll_period_us(size_t head_count, uint32_t user_period_us)
 {
     /* Минимальный физический бюджет шины RS-485 на 230400 8E1:
-     * ~685 мкс (SNAP + 300 мкс settle) + ~2300 мкс на каждую головку. */
+     * ~685 мкс (SNAP + 300 мкс settle) + ~2350 мкс на каждую головку. */
     const uint32_t min_wire_us = 700U + (uint32_t)head_count * 2350U;
     if (user_period_us != 0U) {
         return (user_period_us < min_wire_us) ? min_wire_us : user_period_us;
@@ -167,7 +169,7 @@ static void poll_heads(const uint8_t *ids, size_t count, uint16_t seq)
             heads[i].raw_angle_udeg = raw_angle;
             heads[i].age_us = age_us;
             heads[i].angle_udeg = pc_sync_compensate_udeg(
-                &sync_state[ids[i]], raw_angle, p.t_us, age_us);
+                &sync_state[ids[i]], raw_angle, p.t_us, age_us, sync_k);
         }
     }
 

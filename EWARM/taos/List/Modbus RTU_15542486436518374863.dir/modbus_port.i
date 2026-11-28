@@ -46751,7 +46751,8 @@ static volatile uint8_t event_head, event_tail;
 
 BOOL xMBPortEventInit(void)
 {
-    event_head = event_tail = 0;
+    event_head = 0;
+    event_tail = 0;
     return 1;
 }
 
@@ -46771,9 +46772,11 @@ BOOL xMBPortEventGet(eMBEventType *event)
 {
     uint32_t saved = (__iar_builtin_rsr("PRIMASK"));
     __iar_builtin_disable_interrupt();
-    if (event_head == event_tail) { (__iar_builtin_wsr("PRIMASK", (saved))); return 0; }
-    *event = events[event_tail];
-    event_tail = (uint8_t)((event_tail + 1) % 8);
+    const uint8_t head = event_head;
+    const uint8_t tail = event_tail;
+    if (head == tail) { (__iar_builtin_wsr("PRIMASK", (saved))); return 0; }
+    *event = events[tail];
+    event_tail = (uint8_t)((tail + 1U) % 8);
     (__iar_builtin_wsr("PRIMASK", (saved)));
     return 1;
 }

@@ -54341,7 +54341,6 @@ typedef __builtin_va_list   va_list;
 
 
  
- 
 
  
 
@@ -55112,7 +55111,7 @@ int rev_en=0;
 int offset_avg_num=3;
 int start_offset_cal=0;
 int offset_phase=0;
-int offset_cur=0;
+int offset_cur=64;
 float offset_min[128];
 float offset_max[128];
 float offset_minmax[128];
@@ -55132,7 +55131,6 @@ int offset_snum=7;
  
 int start_angk_cal=0;
 int anglek_phase=101;
-int anglek_iter=0;
 int anglek_cur=0;
 float anglek_minmax[4];
 float anglek_data[4];
@@ -55430,7 +55428,7 @@ float buf_k[128] ={
 
 
  
-float  offset=68;
+uint8_t offset=64U;
 
 
 
@@ -56588,247 +56586,151 @@ void find_avg() {
 
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
  
  
 void angtab_cal(void) {
 
+  static int16_t cal_prev_sector = -1;
+  static int8_t cal_dir = 0;
+  static int8_t cal_pass1_dir = 0;
   uint16_t crc16;
 
-  if (start_calibrate>0) {
-    auto_cal=start_calibrate;
-    start_calibrate=0;
+  if (start_calibrate > 0) {
+    auto_cal = start_calibrate;
+    start_calibrate = 0;
+    old_sector = -1;
+    cal_prev_sector = -1;
+    cal_dir = 0;
 
-    
-    if (auto_cal==1) {
-      for (unsigned char j=0;j<144;j++) {
-        pix_rdy_tab1[j]=0;
-        pix_dif_sum1[j]=0;
-        pix_dif_num1[j]=0;
+    if (auto_cal == 1) {
+      cal_pass1_dir = 0;
+      pix_rdy_num1 = 0;
+      for (unsigned char j = 0; j < 144; j++) {
+        pix_rdy_tab1[j] = 0;
+        pix_dif_sum1[j] = 0.0f;
+        pix_dif_num1[j] = 0;
+        new_ang_tab1[j] = 0.0f;
       }
-      pix_rdy_num1=0;
-      for (unsigned char j=0;j<144;j++) {
-        new_ang_tab1[j]=0;
+    } else if (auto_cal == 2) {
+      if (cal_pass1_dir == 0) {
+        cal_pass1_dir = 1;
       }
-    }
-    else if (auto_cal==2) {
-
-      for (unsigned char j=0;j<144;j++) {
-        pix_rdy_tab2[j]=0;
-        pix_dif_sum2[j]=0;
-        pix_dif_num2[j]=0;
-      }
-      pix_rdy_num2=0;
-
-
-      for (unsigned char j=0;j<144;j++) {
-        new_ang_tab2[j]=0;
+      pix_rdy_num2 = 0;
+      for (unsigned char j = 0; j < 144; j++) {
+        pix_rdy_tab2[j] = 0;
+        pix_dif_sum2[j] = 0.0f;
+        pix_dif_num2[j] = 0;
+        new_ang_tab2[j] = 0.0f;
       }
     }
-    
-    
-  }    
+  }
 
-  
-  if (auto_cal==1) {
+  if ((auto_cal == 1) || (auto_cal == 2)) {
+    if ((cal_prev_sector >= 0) && (cur_sector != cal_prev_sector)) {
+      int diff = (cur_sector - (int)cal_prev_sector + 144) % 144;
+      if ((diff >= 1) && (diff <= 8)) {
+        cal_dir = -1;  
+      } else if ((diff >= (144 - 8)) && (diff < 144)) {
+        cal_dir = 1;   
+      }
+    }
+    cal_prev_sector = (int16_t)cur_sector;
 
-    
+    if ((old_sector >= 0) && (cur_sector != old_sector)) {
+      old_sector = -1;
+    }
+  }
 
+  const uint8_t in_strobe =
+      (((s_l1 >= (offset - 26)) && (s_l1 <= (offset - 25))) ||
+       ((s_l2 >= (offset + 25)) && (s_l2 <= (offset + 26)))) ? 1U : 0U;
 
- 
-    if (  (cur_sector!=old_sector)&& ( ((s_l1>=(offset-26) )&&(s_l1<=(offset-24)))||(((s_l2>=(offset+24))&&(s_l2<=(offset+26)))) )  ) {
+  if (auto_cal == 1) {
+    if ((cal_dir != 0) && (cal_pass1_dir == 0)) {
+      cal_pass1_dir = cal_dir;
+    }
 
-      old_sector=rsector;                                                       
-      cal_sector=cur_sector;
+    if ((cal_dir != 0) && (cal_dir == cal_pass1_dir) &&
+        (cur_sector != old_sector) && in_strobe) {
+      old_sector = cur_sector;
+      cal_sector = cur_sector;
 
+      if (pix_rdy_tab1[cal_sector] == 0) {
+        pix_dif_sum1[cal_sector] += pix_dif;
+        pix_dif_num1[cal_sector]++;
 
-        if ( (pix_dif_num1[cal_sector]>=pix_dif_num_avg) ) {
+        if (pix_dif_num1[cal_sector] >= pix_dif_num_avg) {
+          pix_dif_tab1[cal_sector] = pix_dif_sum1[cal_sector] / (float)pix_dif_num1[cal_sector];
+          pix_rdy_tab1[cal_sector] = 1;
+          pix_rdy_num1++;
 
-          if ( pix_rdy_tab1[cal_sector]==0 ) {
-
-            pix_dif_tab1[cal_sector]=pix_dif_sum1[cal_sector]/pix_dif_num1[cal_sector];
-            pix_rdy_tab1[cal_sector]=1;
-            pix_rdy_num1++;
-            
-            if(pix_rdy_num1==144) {
-
-              float tmp_sum=0;
-              for (unsigned char j=0;j<144;j++) {
-                tmp_sum+=pix_dif_tab1[j];
-              }
-              
-
- 
-              sum_Ai1=tmp_sum;
-              new_ang_tab1[0]=0;
-              for (unsigned char j=1;j<144;j++) {
-                new_ang_tab1[j]=new_ang_tab1[j-1]+pix_dif_tab1[j-1]/sum_Ai1*360;
-
-              }
-              auto_cal=0;                                                       
-                
-              encoder_state=0x20;                                               
-              
+          if (pix_rdy_num1 >= 144) {
+            float tmp_sum = 0.0f;
+            for (unsigned char j = 0; j < 144; j++) {
+              tmp_sum += pix_dif_tab1[j];
             }
-            
-          }
-          
-        }
-        else {
-
-          if ( pix_rdy_tab1[cal_sector]==0 ) {
-
-
-            pix_dif_sum1[cal_sector]+=pix_dif;
-            pix_dif_num1[cal_sector]++;
-
-          }
-
-
-        }
-        
-          
-        
-          
-    }
-    
-
-  }      
-    
-
-
-
-  else if (auto_cal==2) {
-
-    if (  (cur_sector!=old_sector)&& ( ((s_l1>=(offset-26) )&&(s_l1<=(offset-24)))||(((s_l2>=(offset+24))&&(s_l2<=(offset+26)))) )  ) {
-
-      old_sector=lsector;  
-      cal_sector=cur_sector;
-
-        if ( (pix_dif_num2[cal_sector]>=pix_dif_num_avg) ) {
-
-          if ( pix_rdy_tab2[cal_sector]==0 ) {
-
-            pix_dif_tab2[cal_sector]=pix_dif_sum2[cal_sector]/pix_dif_num2[cal_sector];
-            pix_rdy_tab2[cal_sector]=1;
-            pix_rdy_num2++;
-            
-            if(pix_rdy_num2==144) {
-
-              float tmp_sum=0;
-              for (unsigned char j=0;j<144;j++) {
-                tmp_sum+=pix_dif_tab2[j];
-              }
-              sum_Ai2=tmp_sum;
-              new_ang_tab2[0]=0;
-              for (unsigned char j=1;j<144;j++) {
-                new_ang_tab2[j]=new_ang_tab2[j-1]+pix_dif_tab2[j-1]/sum_Ai2*360;
-              }
-                
-              
-
- 
-              for (unsigned char j=0;j<144;j++) {
-                new_ang_tab[j]=(new_ang_tab1[j]+new_ang_tab2[j])/2;
-              }
-
-              memcpy(ang_tab,new_ang_tab,144*4);                       
-
-              memcpy(&eeprom_buf[0x00],&ang_tab,144*4);      
-              crc16=0xFFFF;                                                     
-              for (int i=0x00;i<0x00+144*4;i++) {
-                crc16 = crc_16_step (eeprom_buf[i],crc16);
-              }
-              eeprom_buf[144*4+0]=crc16&0xff;
-              eeprom_buf[144*4+1]=crc16>>8;
-              i2c3_tx_wp=0;                                                     
-              LL_GPIO_ResetOutputPin(((GPIO_TypeDef *) ((0x40000000UL + 0x00020000UL) + 0x0000UL)), 0x00000200U);                     
-              HAL_I2C_Mem_Write_IT(&I2c3Handle, 0xA0, 0x00&0xFF, (0x00000001U), &eeprom_buf[0x00], 144*4+2); 
-
-              encoder_state=0x40;                                               
-
-              auto_cal=0;                                                       
-                
-              
+            sum_Ai1 = tmp_sum;
+            new_ang_tab1[0] = 0.0f;
+            for (unsigned char j = 1; j < 144; j++) {
+              new_ang_tab1[j] = new_ang_tab1[j - 1] + (pix_dif_tab1[j - 1] / sum_Ai1) * 360.0f;
             }
-            
+            auto_cal = 0;
+            encoder_state = 0x20;
           }
-          
         }
-        else {
-
-          if ( pix_rdy_tab2[cal_sector]==0 ) {
-
-            pix_dif_sum2[cal_sector]+=pix_dif;
-            pix_dif_num2[cal_sector]++;
-
-          }
-
-
-        }
-        
-          
+      }
     }
-    
+  } else if (auto_cal == 2) {
+    if ((cal_dir != 0) && (cal_dir == -cal_pass1_dir) &&
+        (cur_sector != old_sector) && in_strobe) {
+      old_sector = cur_sector;
+      cal_sector = cur_sector;
 
-  }      
-    
+      if (pix_rdy_tab2[cal_sector] == 0) {
+        pix_dif_sum2[cal_sector] += pix_dif;
+        pix_dif_num2[cal_sector]++;
 
+        if (pix_dif_num2[cal_sector] >= pix_dif_num_avg) {
+          pix_dif_tab2[cal_sector] = pix_dif_sum2[cal_sector] / (float)pix_dif_num2[cal_sector];
+          pix_rdy_tab2[cal_sector] = 1;
+          pix_rdy_num2++;
 
+          if (pix_rdy_num2 >= 144) {
+            float tmp_sum = 0.0f;
+            for (unsigned char j = 0; j < 144; j++) {
+              tmp_sum += pix_dif_tab2[j];
+            }
+            sum_Ai2 = tmp_sum;
+            new_ang_tab2[0] = 0.0f;
+            for (unsigned char j = 1; j < 144; j++) {
+              new_ang_tab2[j] = new_ang_tab2[j - 1] + (pix_dif_tab2[j - 1] / sum_Ai2) * 360.0f;
+            }
 
+            for (unsigned char j = 0; j < 144; j++) {
+              new_ang_tab[j] = (new_ang_tab1[j] + new_ang_tab2[j]) * 0.5f;
+            }
 
+            memcpy(ang_tab, new_ang_tab, 144 * 4);
+            memcpy(&eeprom_buf[0x00], &ang_tab, 144 * 4);
+            crc16 = 0xFFFFU;
+            for (int i = 0x00; i < 0x00 + 144 * 4; i++) {
+              crc16 = crc_16_step(eeprom_buf[i], crc16);
+            }
+            eeprom_buf[144*4 + 0] = (uint8_t)(crc16 & 0xFFU);
+            eeprom_buf[144*4 + 1] = (uint8_t)(crc16 >> 8);
+            i2c3_tx_wp = 0;
+            LL_GPIO_ResetOutputPin(((GPIO_TypeDef *) ((0x40000000UL + 0x00020000UL) + 0x0000UL)), 0x00000200U);
+            HAL_I2C_Mem_Write_IT(&I2c3Handle, 0xA0, 0x00 & 0xFF,
+                                 (0x00000001U), &eeprom_buf[0x00], 144 * 4 + 2);
 
-
-  
-
-
-}  
-  
-  
-
-
-
-
-
-
-
-
-
-
-
+            encoder_state = 0x40;
+            auto_cal = 0;
+          }
+        }
+      }
+    }
+  }
+}
 
 
 
@@ -56872,7 +56774,7 @@ void offset_cal(void) {
     switch (offset_phase) {
 
     case 0:
-      offset = (float)offset_cur;
+      offset = offset_cur;
       offset_phase = 1;
       break;
 
@@ -56889,7 +56791,7 @@ void offset_cal(void) {
           offset_cur++;
           offset_phase = 0;
         } else {
-          offset_tmp = 1.0f;
+          offset_tmp = 1;
           offset_found = offset_start;
           for (int i = offset_start; i <= offset_end; i++) {
             if (offset_minmax[i] < offset_tmp) {
@@ -56916,7 +56818,7 @@ void offset_cal(void) {
       break;
 
     case 2:
-      offset = (float)offset_cur;
+      offset = offset_cur;
       offset_phase = 3;
       break;
 
@@ -56931,7 +56833,7 @@ void offset_cal(void) {
           offset_cur--;
           offset_phase = 2;
         } else {
-          offset_tmp = 1.0f;
+          offset_tmp = 1;
           offset_found = left_limit;
           for (int i = left_limit; i <= offset_end; i++) {
             if (offset_minmax[i] < offset_tmp) {
@@ -56945,7 +56847,7 @@ void offset_cal(void) {
       break;
 
     case 4:
-      offset = (float)offset_cur;
+      offset = offset_cur;
       offset_phase = 5;
       break;
 
@@ -56960,7 +56862,7 @@ void offset_cal(void) {
           offset_cur++;
           offset_phase = 4;
         } else {
-          offset_tmp = 1.0f;
+          offset_tmp = 1;
           offset_found = offset_start;
           for (int i = offset_start; i <= right_limit; i++) {
             if (offset_minmax[i] < offset_tmp) {
@@ -56974,7 +56876,7 @@ void offset_cal(void) {
       break;
 
     case 100:
-      offset = (float)offset_found;                                             
+      offset = offset_found;                                                    
 
       memcpy(&eeprom_buf[1536], &offset, 4);                           
       crc16 = 0xFFFFU;                                                          
@@ -57017,16 +56919,6 @@ void offset_cal(void) {
 
 
 
-
-
-
-
-
-
-
-
-
-
  
  
 void angk_cal(void) {
@@ -57042,7 +56934,6 @@ void angk_cal(void) {
         buf_k[i] = 1.0f;
         buf_x3[i] = 0.0f;
       }
-      anglek_iter = 0;
       avg_minmax_num = 0;
       anglek_phase = 1;
       break;
@@ -57073,227 +56964,28 @@ void angk_cal(void) {
           }
         }
 
-         
-        pix_min1_num = (6 + 4);
-        pix_min1_val = 4096.0f;
-        for (int i = (6 + 4); i <= ((57 - 1) + 51 + 15); i++) {
-          if ((buf_x3[i] >= 50.0f) && (buf_x3[i] < pix_min1_val)) {
-            pix_min1_val = buf_x3[i];
-            pix_min1_num = i;
-          }
-        }
-
-        pix_min2_num = (6 + 4) + 1;
-        pix_min2_val = 4096.0f;
-        for (int i = (6 + 4); i <= ((57 - 1) + 51 + 15); i++) {
-          if ((buf_x3[i] >= 50.0f) && (buf_x3[i] < pix_min2_val) &&
-              (i != pix_min1_num)) {
-            pix_min2_val = buf_x3[i];
-            pix_min2_num = i;
-          }
-        }
-
-        pix_min3_num = (6 + 4) + 2;
-        pix_min3_val = 4096.0f;
-        for (int i = (6 + 4); i <= ((57 - 1) + 51 + 15); i++) {
-          if ((buf_x3[i] >= 50.0f) && (buf_x3[i] < pix_min3_val) &&
-              (i != pix_min1_num) && (i != pix_min2_num)) {
-            pix_min3_val = buf_x3[i];
-            pix_min3_num = i;
-          }
-        }
-
-        pix_min4_num = (6 + 4) + 3;
-        pix_min4_val = 4096.0f;
-        for (int i = (6 + 4); i <= ((57 - 1) + 51 + 15); i++) {
-          if ((buf_x3[i] >= 50.0f) && (buf_x3[i] < pix_min4_val) &&
-              (i != pix_min1_num) && (i != pix_min2_num) && (i != pix_min3_num)) {
-            pix_min4_val = buf_x3[i];
-            pix_min4_num = i;
-          }
-        }
-
-        
- 
-        memset(buf_x3, 0, sizeof(buf_x3));
-        anglek_iter = 0;
         avg_minmax_num = 0;
-        anglek_phase = 2;
-      }
-      break;
-
-    case 2:
-      if (avg_minmax_num > offset_avg_num) {
-        pix_max = 0.0f;
-        pix_min = 4095.0f;
-        for (int i = 6; i <= (57 + 69); i++) {
-          if (buf_x3[i] >= 50.0f) {
-            if (buf_x3[i] > pix_max) pix_max = buf_x3[i];
-            if (buf_x3[i] < pix_min) pix_min = buf_x3[i];
-          }
-        }
-        if (pix_max < 50.0f) {
-          pix_min = pix_max;
-        }
-        pix_min_max = pix_max - pix_min;
-
-        if ((pix_min_max < 100.0f) || (++anglek_iter >= 5)) {
-          anglek_phase = 3;
-        } else {
-          for (int i = 6; i <= (57 + 69); i++) {
-            if ((pix_max >= 50.0f) && (buf_x3[i] >= 50.0f)) {
-              float gain = buf_k[i] * (pix_max / buf_x3[i]);
-              if (gain < 0.25f) gain = 0.25f;
-              if (gain > 4.00f) gain = 4.00f;
-              buf_k[i] = gain;
-            }
-          }
-          memset(buf_x3, 0, sizeof(buf_x3));
-          avg_minmax_num = 0;
-          anglek_phase = 2;
-        }
-      }
-      break;
-
-    case 3:
-      avg_minmax_num = 0;
-      for (int i = anglek_start; i <= anglek_end; i++) {
-        anglek_minmax[i] = 1.0f;
-      }
-      anglek_cur = anglek_start;
-      buf_k_num = (int16_t)pix_min1_num;
-      anglek_data[anglek_start] = buf_k[buf_k_num];
-      for (int i = anglek_start + 1; i <= anglek_end; i++) {
-        float cand = anglek_data[i - 1] * 1.04f;
-        anglek_data[i] = (cand > 4.00f) ? 4.00f : cand;
-      }
-      buf_k[buf_k_num] = anglek_data[anglek_cur];
-      anglek_phase++;
-      break;
-
-    case 4:
-      if (avg_minmax_num > offset_avg_num) {
-        if ((anglek_cur >= anglek_start) && (anglek_cur <= anglek_end)) {
-          anglek_minmax[anglek_cur] = min_max;
-        }
-        avg_minmax_num = 0;
-
-        if (anglek_cur < anglek_end) {
-          anglek_cur++;
-          buf_k[buf_k_num] = anglek_data[anglek_cur];
-        } else {
-          anglek_tmp = 1.0f;
-          anglek_found = anglek_start;
-          for (int i = anglek_start; i <= anglek_end; i++) {
-            if (anglek_minmax[i] < anglek_tmp) {
-              anglek_found = i;
-              anglek_tmp = anglek_minmax[i];
-            }
-          }
-          buf_k[buf_k_num] = anglek_data[anglek_found];
-          anglek_phase++;
-        }
-      }
-      break;
-
-    case 5:
-      avg_minmax_num = 0;
-      for (int i = anglek_start; i <= anglek_end; i++) {
-        anglek_minmax[i] = 1.0f;
-      }
-      anglek_cur = anglek_start;
-      buf_k_num = (int16_t)pix_min2_num;
-      anglek_data[anglek_start] = buf_k[buf_k_num];
-      for (int i = anglek_start + 1; i <= anglek_end; i++) {
-        float cand = anglek_data[i - 1] * 1.04f;
-        anglek_data[i] = (cand > 4.00f) ? 4.00f : cand;
-      }
-      buf_k[buf_k_num] = anglek_data[anglek_cur];
-      anglek_phase++;
-      break;
-
-    case 6:
-      if (avg_minmax_num > offset_avg_num) {
-        if ((anglek_cur >= anglek_start) && (anglek_cur <= anglek_end)) {
-          anglek_minmax[anglek_cur] = min_max;
-        }
-        avg_minmax_num = 0;
-
-        if (anglek_cur < anglek_end) {
-          anglek_cur++;
-          buf_k[buf_k_num] = anglek_data[anglek_cur];
-        } else {
-          anglek_tmp = 1.0f;
-          anglek_found = anglek_start;
-          for (int i = anglek_start; i <= anglek_end; i++) {
-            if (anglek_minmax[i] < anglek_tmp) {
-              anglek_found = i;
-              anglek_tmp = anglek_minmax[i];
-            }
-          }
-          buf_k[buf_k_num] = anglek_data[anglek_found];
-          anglek_phase++;
-        }
-      }
-      break;
-
-    case 7:
-      avg_minmax_num = 0;
-      for (int i = anglek_start; i <= anglek_end; i++) {
-        anglek_minmax[i] = 1.0f;
-      }
-      anglek_cur = anglek_start;
-      buf_k_num = (int16_t)pix_min3_num;
-      anglek_data[anglek_start] = buf_k[buf_k_num];
-      for (int i = anglek_start + 1; i <= anglek_end; i++) {
-        float cand = anglek_data[i - 1] * 1.04f;
-        anglek_data[i] = (cand > 4.00f) ? 4.00f : cand;
-      }
-      buf_k[buf_k_num] = anglek_data[anglek_cur];
-      anglek_phase++;
-      break;
-
-    case 8:
-      if (avg_minmax_num > offset_avg_num) {
-        if ((anglek_cur >= anglek_start) && (anglek_cur <= anglek_end)) {
-          anglek_minmax[anglek_cur] = min_max;
-        }
-        avg_minmax_num = 0;
-
-        if (anglek_cur < anglek_end) {
-          anglek_cur++;
-          buf_k[buf_k_num] = anglek_data[anglek_cur];
-        } else {
-          anglek_tmp = 1.0f;
-          anglek_found = anglek_start;
-          for (int i = anglek_start; i <= anglek_end; i++) {
-            if (anglek_minmax[i] < anglek_tmp) {
-              anglek_found = i;
-              anglek_tmp = anglek_minmax[i];
-            }
-          }
-          buf_k[buf_k_num] = anglek_data[anglek_found];
-          anglek_phase = 100;
-        }
+        anglek_phase = 100;
       }
       break;
 
     case 100:
-      memcpy(&eeprom_buf[768], &buf_k, 512);                           
-      crc16 = 0xFFFFU;                                                          
+      memcpy(&eeprom_buf[768], &buf_k, 512);
+      crc16 = 0xFFFFU;
       for (int i = 768; i < 768 + 512; i++) {
         crc16 = crc_16_step(eeprom_buf[i], crc16);
       }
       eeprom_buf[1280 + 0] = (uint8_t)(crc16 & 0xFFU);
       eeprom_buf[1280 + 1] = (uint8_t)(crc16 >> 8);
-      i2c3_tx_wp = 0;                                                           
-      LL_GPIO_ResetOutputPin(((GPIO_TypeDef *) ((0x40000000UL + 0x00020000UL) + 0x0000UL)), 0x00000200U);                             
-      HAL_I2C_Mem_Write_IT(&I2c3Handle, 0xA6, 768 & 0xFF, (0x00000001U), &eeprom_buf[768], 514);
+      i2c3_tx_wp = 0;
+      LL_GPIO_ResetOutputPin(((GPIO_TypeDef *) ((0x40000000UL + 0x00020000UL) + 0x0000UL)), 0x00000200U);
+      HAL_I2C_Mem_Write_IT(&I2c3Handle, 0xA6, 768 & 0xFF,
+                           (0x00000001U), &eeprom_buf[768], 514);
 
-      encoder_state = 0x80;                                                     
+      encoder_state = 0x80;
       backlight_width_en = 1;
       anglek_phase = 101;
-      start_angk_cal = 0;                                                       
+      start_angk_cal = 0;
       break;
 
     case 101:
@@ -57302,6 +56994,7 @@ void angk_cal(void) {
     }
   }
 }
+
 
 
 
@@ -57527,7 +57220,7 @@ void init_vars() {
   
   phase=0;
   for (unsigned char j=0;j<200;j++) {
-   delta_cor[j]=0.01*sin((j-100)*3.1415926/50.+phase);
+   delta_cor[j]=0.01f*arm_sin_f32((float)((j-100)*3.1415926f/50.0f+phase));
   }
 
 
@@ -58269,9 +57962,11 @@ void DMA2_Stream3_IRQHandler(void)
 
     
  
-    const uint32_t new_exp_cyccnt = (backlight_width_ticks != 0U)
-        ? (si_cyccnt + 2U * (uint32_t)backlight_delay_ticks + (uint32_t)backlight_width_ticks)
-        : si_cyccnt;
+    const uint32_t si_now = si_cyccnt;               
+    const uint32_t delay = backlight_delay_ticks;
+    const uint32_t width = backlight_width_ticks;
+    const uint32_t new_exp_cyccnt =
+        (width != 0U) ? (si_now + 2U * delay + width) : si_now;
 
     
  
