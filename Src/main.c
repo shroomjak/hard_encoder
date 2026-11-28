@@ -25,9 +25,10 @@
   *   calc_ang()         -> cur_ang_X            (итоговый угол в градусах)
   *   find_avg() -> encoder_calibration_step()   (диспетчер самокалибровки)
   *
-  * ТЕРМИНЫ (подробно - в docs/main_c_overview.md и docs/angle_math_and_calibration.md):
-  *   ADC/АЦП, DMA, DAC/ЦАП, I2C, EEPROM, GPIO, EXTI, NVIC, DWT,
-  *   HAL/LL - см. словарь терминов в docs/main_c_overview.md.
+  * ТЕРМИНЫ: ADC/АЦП, DAC/ЦАП, I2C, EEPROM, GPIO, DWT расшифрованы в комментариях
+  *   этого файла по месту использования. Аппаратные узлы, прерывания и конвейер
+  *   кадра - docs/main_c_overview.md; математика угла и калибровок -
+  *   docs/angle_math_and_calibration.md.
   ******************************************************************************
   * @attention
   *
@@ -109,15 +110,16 @@
 /* ---- Окно корреляционного поиска репера --------------------------------- */
 
 /* find_startpixel() перебирает i от STARTPIXEL_MIN до STARTPIXEL_MAX-1.
-   Верхняя граница выбрана так, чтобы шаблон, который читает buf_x1[i+69],
-   не вышел за массив из 128 пикселей (57+69 = 126 < 128).                    */
+   Шаблон читает пиксели buf_x1[i .. i+69], то есть весь поиск использует
+   пиксели 6..125 (последний сдвиг 56: 56+69 = 125 < 128).                    */
 #define STARTPIXEL_MIN          6
 #define STARTPIXEL_MAX          57
 
 /* Рабочий диапазон пикселей линейки для калибровки чувствительности buf_k[]:
-   охватывает все отсчёты [6..126], участвующие в поиске реперов find_startpixel()
-   (STARTPIXEL_MIN = 6 .. STARTPIXEL_MAX + 69 = 126) и в субпиксельной оценке
-   mes_piks() / BR4_C() для обоих реперов пары (ядро [max_X0 - 3 .. max_X0 + 3]).
+   [6..126] (STARTPIXEL_MIN .. STARTPIXEL_MAX + 69). Он с запасом в один пиксель
+   охватывает отсчёты 6..125, участвующие в поиске реперов find_startpixel(), и
+   окно 7..125 субпиксельной оценки mes_piks() / BR4_C() для обоих реперов пары
+   (ядро [max_X0 - 3 .. max_X0 + 3]).
    Прежний интервал [15..119]/[16..119] оставлял рабочие краевые пиксели 6..15 и
    120..126 с коэффициентом 1.0 рядом с откалиброванными соседями, создавая
    ступенчатое искажение профиля репера внутри антисимметричного ядра BR4_C().
@@ -129,6 +131,12 @@
 #define ANGK_MIN_VALID_PEAK     50.0f
 #define ANGK_GAIN_MIN           0.25f
 #define ANGK_GAIN_MAX           4.00f
+
+/* Допустимые значения точки съёма offset - целого номера пикселя линейки.
+   Ноль исключён: в прежнем float-образе EEPROM младший байт целого значения
+   равен 0, по этому признаку offset_eeprom_unpack() отличает старый формат.  */
+#define OFFSET_PIX_MIN          1
+#define OFFSET_PIX_MAX          127
 
 /* Пиксель-"водораздел": если найденный репер правее CENTER_PIXEL, он считается
    ПРАВЫМ репером пары, иначе - ЛЕВЫМ. Нужно, чтобы однозначно достроить
@@ -205,10 +213,12 @@
 
 /* ---- DWT: аппаратный счётчик тактов ядра Cortex-M -----------------------
    DWT (Data Watchpoint and Trace) - отладочный блок ядра. Регистр DWT_CYCCNT
-   считает такты процессора. Здесь он используется как профилировщик: счётчик
-   сбрасывается в начале кадра (DMA2_Stream3_IRQHandler) и читается в конце
-   обработки в main(); cycles_max хранит худший случай. При 216 МГц 1 такт =
-   4.63 нс, бюджет на кадр = время считывания линейки (~80 мкс ~ 17000 тактов).
+   считает такты процессора непрерывно (не сбрасывается) и служит единой шкалой
+   времени головки: по нему ставятся метка середины экспозиции кадра
+   (DMA2_Stream3_IRQHandler) и метка приёма байта SNAP (USART1_IRQHandler), а
+   main() измеряет длительность обработки кадра (cycles, худший случай -
+   cycles_max). При 216 МГц 1 такт = 4.63 нс, 216 тактов = 1 мкс; период кадра
+   линейки ~103 мкс ~ 22000 тактов.
    Доступ идёт прямой записью по абсолютным адресам регистров.                */
 /* DWT (Data Watchpoint and Trace) registers, only exists on ARM Cortex with a DWT unit */
 /*!< DWT Control register */
@@ -691,7 +701,7 @@ uint16_t bck_pixel;
    и тем вероятнее, что ошибся именно он (используется в calc_sector/bit_err_corr).
    Размер массива (9 строк) должен совпадать с границами циклов в
    find_datablock() и calc_sector(); маска разряда в bit_err_corr() -
-   (0x100 >> badbit_pos). См. docs/angle_math_and_calibration.md, п.5.3.       */
+   (0x100 >> badbit_pos). См. docs/angle_math_and_calibration.md, п.2.3.       */
 int16_t pix[9][2];
 
 
@@ -715,10 +725,10 @@ float pix_size;
 
 
 /* ---- Счётчики контроля ошибок (только для диагностики через отладчик) --
-   sec_cnt  - сколько кадров уже обработано (первые 50 - "прогрев", проверка
-              непрерывности сектора ещё не включена);
-   serrcnt2 - сколько раз запускалась побитовая коррекция;
-   serrcnt1 - сколько раз коррекция НЕ помогла (неисправимая ошибка кадра);
+   serrcnt2 - сколько кадров не прошли первичную проверку в err_corr() (кода
+              нет в таблице либо сектор вне окна соседства);
+   serrcnt1 - сколько из них не удалось исправить (кадр отбракован);
+   sec_cnt, serrcnt, serrcnt3 - не используются (остались от прежних версий);
    errorflag= 1 означает, что угол в этом кадре считать нельзя.               */
 //Sector error control
 unsigned sec_cnt=0;
@@ -952,7 +962,7 @@ int rev_en=0;
 int offset_avg_num=3;
 int start_offset_cal=0;
 int offset_phase=0;
-int offset_cur=0;
+int offset_cur=64;
 float offset_min[128];
 float offset_max[128];
 float offset_minmax[128];
@@ -1266,9 +1276,10 @@ float buf_k[128] ={
 
 
 
-/* Точка съёма угла на линейке (в пикселях, дробная). Значение по умолчанию 64
-   перекрывается значением из EEPROM в init_vars(), если его CRC16 сошлась.
-   Подбирается автоматически функцией offset_cal() (команда SPI 0x13).        */
+/* Точка съёма угла на линейке: целый номер пикселя OFFSET_PIX_MIN..OFFSET_PIX_MAX
+   (offset_cal() перебирает её по сетке с шагом 1 пиксель). Значение по умолчанию 64
+   перекрывается значением из EEPROM в init_vars(), если сошлась CRC16 и образ
+   разобран offset_eeprom_unpack(). Подбирается командой калибровки 0x13.       */
 uint8_t offset=64U;
 
 
@@ -1480,6 +1491,8 @@ float calc (float *mas, int centor_int);
 void init_vars();
 void angtab_cal(void);
 void offset_cal(void);
+void offset_eeprom_pack(uint8_t value, uint8_t *image);                         //offset -> 4-byte EEPROM image
+uint8_t offset_eeprom_unpack(const uint8_t *image, uint8_t *value);             //4-byte EEPROM image -> offset
 void angk_cal(void);
 static void Backlight_StartFromSI(void);
 static void Backlight_StartTimer(uint16_t ticks);
@@ -1497,8 +1510,9 @@ static void DelayTim4Ticks(uint16_t ticks);
   * @brief  Шаг 1 конвейера: предобработка кадра фотолинейки.
   *
   * Что делает:
-  *   1) вычитает тёмновой уровень adc_offset из каждого пикселя buf_x0 -> buf_x1
-  *      (отрицательные значения обрезаются в 0);
+  *   1) вычитает тёмновой уровень adc_offset из пикселей 1..126 buf_x0 -> buf_x1
+  *      (отрицательные значения обрезаются в 0); крайние пиксели 0 и 127 не
+  *      обрабатываются, buf_x1[0] и buf_x1[127] всегда равны 0;
   *   2) находит max_data и min_data по кадру - они нужны корреляционному
   *      детектору репера в find_startpixel() как опорные уровни "белого"/"чёрного";
   *   3) если идёт калибровка buf_k (anglek_phase < 4), ведёт ПИКОВЫЙ ДЕТЕКТОР
@@ -1510,7 +1524,8 @@ static void DelayTim4Ticks(uint16_t ticks);
   * вторая головка, стоящая зеркально, выдаёт угол в той же системе отсчёта.
   *
   * Цикл идёт шагом 2 (две операции за итерацию) - ручное развёртывание цикла
-  * ради скорости: функция вызывается ~12000 раз в секунду.
+  * ради скорости: функция вызывается на каждый кадр, ~9800 раз в секунду
+  * (период кадра ~102 мкс).
   *
   * @param  none
   * @retval none
@@ -1575,8 +1590,11 @@ void copy_data(void) {
   * сразу ПАРА реперов - это резко снижает вероятность ложного срабатывания на
   * случайном сочетании битов кода. Максимум scor[] и есть положение репера.
   *
-  * Выбор между двумя лучшими кандидатами идёт не по самому scor, а по
-  * "остроте" пика: scor_max = 2*scor[p] - scor[p-1] - scor[p+1] + scor[p];
+  * Кандидатов два: max1_pos - максимум scor[] и max2_pos - лучшее значение
+  * scor[] ЛЕВЕЕ максимума (предыдущий рекорд при проходе слева направо; часто
+  * это соседняя точка на склоне того же пика, пики правее максимума не
+  * рассматриваются). Из двух выбирается не больший scor, а более "острый" пик:
+  * scor_max = 2*scor[p] - scor[p-1] - scor[p+1] + scor[p];
   * настоящий репер даёт узкий пик, ложный - размытый.
   *
   * Затем по правилу CENTER_PIXEL достраивается второй репер пары:
@@ -1799,13 +1817,13 @@ void find_datablock(void) {
   *      Это "мягкое решение" (soft decision), оно используется bit_err_corr().
   *   2) СБОРКА КОДА: бит = 1, если pix[i][1] > pix[i][0]; биты пакуются
   *      старшим вперёд, начиная с маски 0x100 (9 бит) -> data_byte.
-  *   3) ПОИСК В ТАБЛИЦЕ bit_tab[]: линейный перебор 144 значений;
-  *      rem_sec = найденный индекс (= номер сектора) или 255, если кода нет
-  *      в таблице (это признак ошибки чтения).
+  *   3) ДЕКОДИРОВАНИЕ: одно обращение к таблице sector_by_code[512] (обратной
+  *      к bit_tab[]); rem_sec = номер сектора 0..143 или 255, если такого кода
+  *      на диске нет (это признак ошибки чтения).
   *
-  * Границы всех трёх циклов равны 9 - числу информационных бит и размеру
-  * массива pix[9][2]. Индексация согласована с bit_err_corr(): биту с индексом
-  * badbit_pos соответствует маска (0x100 >> badbit_pos).
+  * Действия 1 и 2 выполняются в одном цикле из 9 шагов - по числу информационных
+  * бит и размеру массива pix[9][2]. Индексация согласована с bit_err_corr(): биту
+  * с индексом badbit_pos соответствует маска (0x100 >> badbit_pos).
   *
   * @param  none
   * @retval none
@@ -1853,7 +1871,7 @@ void calc_sector(void) {
   *
   * cursec = rem_sec, lsec = cursec-1, rsec = cursec+1 (с заворотом по модулю 144).
   * Тройка {lsec, cursec, rsec} - это "окно доверия" для СЛЕДУЮЩЕГО кадра:
-  * за один кадр (около 80 мкс) вал физически не может уйти более чем на сектор,
+  * за один кадр (около 103 мкс) вал физически не может уйти более чем на сектор,
   * поэтому любой номер вне этого окна трактуется как ошибка чтения.
   *
   * @param  none
@@ -1943,13 +1961,16 @@ void startpixel_err_corr(void) {
   *
   * Алгоритм "flip the least reliable bit": если запас надёжности худшего бита
   * badbit_value меньше порога 1000 отсчётов АЦП, считаем, что ошибся именно он,
-  * инвертируем соответствующий разряд data_byte и повторяем поиск в bit_tab[].
-  * Это простейший вариант декодирования по мягкому решению (Chase-1).
+  * инвертируем соответствующий разряд data_byte и заново берём номер сектора
+  * из sector_by_code[512]. Это простейший вариант декодирования по мягкому
+  * решению (Chase-1). Попал ли исправленный номер в окно соседства, проверяет
+  * вызывающая err_corr(); при badbit_value >= 1000 функция ничего не меняет.
   *
   * Маска разряда: (0x100 >> badbit_pos) - код 9-битный, старший значащий
   * разряд 0x100 соответствует pix[0] (см. упаковку в calc_sector()).
-  * Порог 1000 - эмпирический, зависит от амплитуды сигнала (её удерживает
-  * АРУ подсветки около MAX_LEVEL_PIX = 3700, т.е. 1000 ~ 27 % размаха).
+  * Порог 1000 - эмпирический, в отсчётах АЦП (шкала 0..4095), и зависит от
+  * амплитуды сигнала. В текущей сборке АРУ подсветки выключена, амплитуду
+  * задаёт фиксированная длительность вспышки (см. main()).
   *
   * @param  none
   * @retval none
@@ -1980,29 +2001,33 @@ void bit_err_corr(void) {
 /**
   * @brief  Шаг 6 конвейера: контроль достоверности и коррекция ошибок.
   *
-  * РЕЖИМ ПРОГРЕВА (первые 50 кадров, sec_cnt < 50): истории ещё нет, любой
-  * прочитанный номер принимается на веру, errorflag сбрасывается.
+  * Кадр ПРИНИМАЕТСЯ, если код найден в таблице (rem_sec < 144) и при этом
+  *   - истории нет (sector_history_valid == 0: первый кадр после включения
+  *     или после отбракованного кадра) - номер принимается без проверки, либо
+  *   - номер попал в окно соседства {lsec, cursec, rsec} предыдущего
+  *     принятого кадра.
   *
-  * РАБОЧИЙ РЕЖИМ:
-  *   если rem_sec == 255 (кода нет в таблице) ИЛИ rem_sec не попал в окно
-  *   доверия {lsec, cursec, rsec}:
-  *       serrcnt2++ ; bit_err_corr()   - пробуем исправить худший бит;
-  *       если и после этого номер вне окна:
-  *           serrcnt1++ ; errorflag = 1 - кадр признан недостоверным,
-  *           угол в этом кадре НЕ пересчитывается (см. main()),
-  *           но окно доверия всё равно переустанавливается на новый номер,
-  *           иначе головка навсегда "залипнет" после реального проскока.
-  *   иначе save_sector().
+  * Иначе serrcnt2++ и, если история есть, одна попытка bit_err_corr():
+  * при badbit_value < 1000 инвертируется наименее надёжный бит; кадр
+  * принимается, только если новый номер попал в окно соседства, иначе
+  * data_byte и rem_sec возвращаются к исходным.
   *
-  * Итог: sector / lsector / rsector - то, чем пользуется calc_ang().
+  * Если кадр так и не принят: serrcnt1++, errorflag = 1, история сбрасывается
+  * (sector_history_valid = 0). sector / lsector / rsector и окно соседства
+  * остаются от последнего принятого кадра, угол в этом кадре НЕ пересчитывается
+  * (см. main()), а следующий кадр с допустимым кодом принимается без проверки
+  * соседства - так головка не "залипает" после реального проскока.
+  *
+  * Если кадр принят: save_sector() обновляет окно соседства, errorflag = 0;
+  * sector / lsector / rsector - то, чем пользуется calc_ang().
   *
   * @param  none
   * @retval none
   */
 /*-----------------------------------------------------------------------------------*/
 
-/* История пригодна только после принятого кадра.
-   Сбрасывать также при отбраковке геометрии кадра. */
+/* История пригодна только после принятого кадра. Сбрасывается здесь при
+   отбраковке кадра и в main(), если вычисленный угол вышел из [0, 360). */
 static uint8_t sector_history_valid = 0U;
 
 void err_corr(void)
@@ -2574,13 +2599,66 @@ void angtab_cal(void) {
 }
 
 /**
+  * @brief  Образ offset в EEPROM: 4 байта (стр. 6, адрес 1536), за ними CRC16.
+  *
+  * Байт 0 - offset (uint8_t, номер пикселя), байты 1..3 - нули. Размер блока
+  * оставлен прежним (4 + 2 байта), карта EEPROM не меняется.
+  *
+  * @param  value точка съёма OFFSET_PIX_MIN..OFFSET_PIX_MAX
+  * @param  image буфер образа, 4 байта
+  * @retval none
+  */
+/*-----------------------------------------------------------------------------------*/
+void offset_eeprom_pack(uint8_t value, uint8_t *image) {
+
+  image[0] = value;
+  image[1] = 0U;
+  image[2] = 0U;
+  image[3] = 0U;
+}
+
+/**
+  * @brief  Разбор 4-байтного образа offset из EEPROM (CRC16 проверяет init_vars()).
+  *
+  * Принимаются оба формата, встречающиеся в уже откалиброванных головках:
+  *   - байт 0 = offset (uint8_t). Байты 1..3 не анализируются: промежуточная
+  *     версия прошивки записывала в них содержимое соседних переменных ОЗУ;
+  *   - все 4 байта = float с целым значением (исходный формат). У таких чисел
+  *     младший байт равен 0, поэтому с первым форматом они не пересекаются.
+  *
+  * @param  image буфер образа, 4 байта
+  * @param  value куда записать принятое значение (при отказе не изменяется)
+  * @retval 1 - значение принято, 0 - образ отвергнут (остаётся offset по умолчанию)
+  */
+/*-----------------------------------------------------------------------------------*/
+uint8_t offset_eeprom_unpack(const uint8_t *image, uint8_t *value) {
+
+  float legacy;
+
+  if ((image[0] >= OFFSET_PIX_MIN) && (image[0] <= OFFSET_PIX_MAX)) {
+    *value = image[0];
+    return 1U;
+  }
+
+  memcpy(&legacy, image, sizeof(legacy));
+  if ((legacy >= (float)OFFSET_PIX_MIN) && (legacy <= (float)OFFSET_PIX_MAX)) {
+    const uint8_t pixel = (uint8_t)legacy;
+    if ((float)pixel == legacy) {
+      *value = pixel;
+      return 1U;
+    }
+  }
+  return 0U;
+}
+
+/**
   * @brief  САМОКАЛИБРОВКА offset - поиск точки съёма угла на линейке.
   *
   * Задача одномерной минимизации: найти целое offset, при котором размах
   * остаточной ошибки min_max (см. find_avg) минимален.
   *
-  * Реализована конечным автоматом по offset_phase; на каждую пробу тратится
-  * offset_avg_num (=3) полных оборота вала:
+  * Реализована конечным автоматом по offset_phase; на каждую пробу нужно
+  * offset_avg_num + 1 = 4 прохода через 0/360 (около 4 оборотов вала):
   *   0   - применить offset = offset_cur;
   *   1   - дождаться avg_minmax_num > 3, записать min_max в offset_minmax[],
   *         сдвинуться к следующему значению до offset_end; затем найти минимум
@@ -2590,14 +2668,15 @@ void angtab_cal(void) {
   *         если на ПРАВОМ (>64) - вправо (фазы 4/5) до offset_end+offset_snum = 72;
   *         если ровно 64 - сразу на фазу 100;
   *   2/3, 4/5 - те же "применить и измерить" при расширении окна;
-  *   100 - offset = offset_found, запись 4 байт + CRC16 в EEPROM (стр. 6, адрес
-  *         1536), encoder_state = 0x60, start_offset_cal = 0, переход на 101;
+  *   100 - offset = offset_found, запись образа offset_eeprom_pack() (4 байта)
+  *         + CRC16 в EEPROM (стр. 6, адрес 1536), encoder_state = 0x60,
+  *         start_offset_cal = 0, переход на 101;
   *   101 - калибровка завершена, ничего не делать.
   *
   * Запуск - установка флагов (обнуляются offset_phase, avg_minmax_num,
   * массив offset_minmax[] = 1.0f, encoder_state = 0x50; команда 0x13
   * через encoder_calibration_command(), без SPI).
-  * Время работы: примерно (число проб) * 3 оборота, то есть вал надо вращать
+  * Время работы: примерно (число проб) * 4 оборота, то есть вал надо вращать
   * равномерно всё это время.
   *
   * @param  none
@@ -2607,15 +2686,15 @@ void angtab_cal(void) {
 void offset_cal(void) {
 
   uint16_t crc16;
-  const int left_limit = (offset_start > offset_snum) ? (offset_start - offset_snum) : 0;
-  const int right_limit = (offset_end + offset_snum < 128) ? (offset_end + offset_snum) : 127;
+  const int left_limit = (offset_start - offset_snum > OFFSET_PIX_MIN) ? (offset_start - offset_snum) : OFFSET_PIX_MIN;
+  const int right_limit = (offset_end + offset_snum < OFFSET_PIX_MAX) ? (offset_end + offset_snum) : OFFSET_PIX_MAX;
 
   if (start_offset_cal > 0) {
 
     switch (offset_phase) {
 
     case 0:
-      offset = offset_cur;
+      offset = (uint8_t)offset_cur;
       offset_phase = 1;
       break;
 
@@ -2632,7 +2711,7 @@ void offset_cal(void) {
           offset_cur++;
           offset_phase = 0;
         } else {
-          offset_tmp = 1;
+          offset_tmp = 1.0f;
           offset_found = offset_start;
           for (int i = offset_start; i <= offset_end; i++) {
             if (offset_minmax[i] < offset_tmp) {
@@ -2659,7 +2738,7 @@ void offset_cal(void) {
       break;
 
     case 2:
-      offset = offset_cur;
+      offset = (uint8_t)offset_cur;
       offset_phase = 3;
       break;
 
@@ -2674,7 +2753,7 @@ void offset_cal(void) {
           offset_cur--;
           offset_phase = 2;
         } else {
-          offset_tmp = 1;
+          offset_tmp = 1.0f;
           offset_found = left_limit;
           for (int i = left_limit; i <= offset_end; i++) {
             if (offset_minmax[i] < offset_tmp) {
@@ -2688,7 +2767,7 @@ void offset_cal(void) {
       break;
 
     case 4:
-      offset = offset_cur;
+      offset = (uint8_t)offset_cur;
       offset_phase = 5;
       break;
 
@@ -2703,7 +2782,7 @@ void offset_cal(void) {
           offset_cur++;
           offset_phase = 4;
         } else {
-          offset_tmp = 1;
+          offset_tmp = 1.0f;
           offset_found = offset_start;
           for (int i = offset_start; i <= right_limit; i++) {
             if (offset_minmax[i] < offset_tmp) {
@@ -2717,9 +2796,9 @@ void offset_cal(void) {
       break;
 
     case 100:
-      offset = offset_found;                                                    // use found offset
+      offset = (uint8_t)offset_found;                                           // use found offset
 
-      memcpy(&eeprom_buf[eeprom_offset], &offset, 4);                           // copy offset to write buffer
+      offset_eeprom_pack(offset, &eeprom_buf[eeprom_offset]);                   // offset + 3 zero bytes to write buffer
       crc16 = 0xFFFFU;                                                          // CRC16 calc
       for (int i = eeprom_offset; i < eeprom_offset + 4; i++) {
         crc16 = crc_16_step(eeprom_buf[i], crc16);
@@ -2840,14 +2919,16 @@ void angk_cal(void) {
 /**
   * @brief  АРУ подсветки: удержание амплитуды сигнала в рабочем диапазоне АЦП.
   *
-  * Медленный интегральный регулятор (+-1 тик за 1000 кадров, около 12 раз в
-  * секунду), управляемая величина - ДЛИТЕЛЬНОСТЬ импульса светодиода
-  * backlight_width_ticks (тики TIM4, 1 тик = 1/108 мкс), то есть экспозиция:
-  *     avg_max_data = среднее max_data за avg_amaxX_num = 1000 кадров
-  *     avg_max_data < max_level_pix - 200  -> ширина++  (темно)
-  *     avg_max_data > max_level_pix        -> ширина--  (светло)
-  * Ограничения BACKLIGHT_WIDTH_MIN_TICKS..MAX (2..9400 тиков, т.е. ~0.02..87 мкс).
+  * Медленный интегральный регулятор (+-1 тик за avg_amaxX_num = 10000 кадров,
+  * около 1 раза в секунду), управляемая величина - ДЛИТЕЛЬНОСТЬ импульса
+  * светодиода backlight_width_ticks (тики TIM4, 1 тик = 1/108 мкс), то есть экспозиция:
+  *     avg_max_data = среднее max_data за avg_amaxX_num кадров
+  *     avg_max_data < AGC_LEVEL_LOW  (2000) -> ширина++  (темно)
+  *     avg_max_data > AGC_LEVEL_HIGH (2400) -> ширина--  (светло)
+  * Ограничения AGC_WIDTH_MIN_TICKS..AGC_WIDTH_MAX_TICKS (500..2000 тиков, 4.6..18.5 мкс).
   * Заодно подстраивается тёмновой уровень: adc_offset = avg_max_data / 5.
+  * В текущей сборке регулятор выключен: main() ставит agc_test_disable = 1 и
+  * фиксирует backlight_width_ticks = 2000 (18.5 мкс).
   * Медленность регулятора намеренная: он не должен реагировать на смену сектора,
   * только на загрязнение оптики, старение светодиода и температуру.
   *
@@ -3034,8 +3115,7 @@ void init_vars() {
   }
   eeprom_crc16_offset=eeprom_buf[eeprom_offset_crc] | (eeprom_buf[eeprom_offset_crc+1]<<8);
   if (eeprom_crc16==eeprom_crc16_offset) {
-    memcpy(&offset,&eeprom_buf[eeprom_offset],4);
-    offset_rdy=1;
+    offset_rdy=offset_eeprom_unpack(&eeprom_buf[eeprom_offset],&offset);
   }
 
   //Init lasdac
@@ -3061,7 +3141,7 @@ void init_vars() {
   //compensation BR4
   phase=0;
   for (unsigned char j=0;j<200;j++) {
-   delta_cor[j]=0.01f*sin((float)((j-100)*3.1415926f/50.0f+phase));
+   delta_cor[j]=0.01f*arm_sin_f32((float)((j-100)*3.1415926f/50.0f+phase));
   }
 
 
@@ -3082,7 +3162,7 @@ void init_vars() {
   *   - прерывания выполняют только жёсткое реальное время (тактирование линейки,
   *     перекладывание кадра из DMA);
   *   - вся арифметика идёт в while(1) по флагу adc_rdy, выставленному из
-  *     DMA2_Stream3_IRQHandler. Один проход цикла = один кадр линейки (~80 мкс).
+  *     DMA2_Stream3_IRQHandler. Один проход цикла = один кадр линейки (~103 мкс).
   *
   * Порядок инициализации важен:
   *   HAL_Init -> SystemClock_Config (216 МГц от HSE 25 МГц через PLL) ->
@@ -3137,13 +3217,13 @@ int main(void)
   cycles_max=0;
   
   agc_test_disable = 1U;
-  backlight_width_ticks = 2000;
+  backlight_width_ticks = 1500;
   // Infinite loop
   while (1)
   {
 
     /* Флаг выставляется из DMA2_Stream3_IRQHandler: в buf_x0 лежит свежий
-       кадр линейки. Весь расчёт ниже должен уложиться в период кадра (~80 мкс),
+       кадр линейки. Весь расчёт ниже должен уложиться в период кадра (~103 мкс),
        контроль - по счётчику тактов DWT (cycles / cycles_max).              */
     if (adc_rdy == 1U) {                                                         // ADC frame ready flag
       const uint32_t proc_start_cyccnt = KIN1_GetCycleCounter();
@@ -3480,7 +3560,8 @@ static void MX_ADC2_Init(void)
   *   частота обновления = 108 МГц / 33 = 3.27 МГц,
   *   режим OCMODE_TOGGLE переключает вывод раз за период =>
   *   T-CLK = 1.64 МГц (предел TSL1401CL - 8 МГц).
-  * Полный кадр 128 пикселей = около 78 мкс, то есть примерно 12800 кадров/с.
+  * Считывание кадра (132 такта T-CLK) занимает 80.7 мкс; вместе с паузой tqt = 20 мкс
+  * и перезапуском в DMA2_Stream3_IRQHandler период кадра ~103 мкс (~9.7 тыс. кадров/с).
   * Тот же сигнал заведён на PB11 и служит триггером ADC2, а в обработчике кадра
   * состояние PC6 опрашивается напрямую для привязки импульса SI к фронту такта.
   * @param None
@@ -3747,7 +3828,10 @@ static void MX_GPIO_Init(void)
   * @brief  СЕРДЦЕ СИСТЕМЫ: обработчик завершения кадра фотолинейки.
   *
   * Вызывается, когда DMA закончил перекладывать 132 отсчёта АЦП. Делает:
-  *   1) перезапускает счётчик тактов DWT (начало отсчёта времени обработки кадра);
+  *   1) счётчик тактов DWT здесь НЕ сбрасывается: он идёт непрерывно и даёт
+  *      единую шкалу времени (метка экспозиции кадра, метки байтов USART1).
+  *      modbus_poll_rx_cyccnt() трижды за обработчик опрашивает флаг RXNE и
+  *      запоминает момент прихода байта, попавшего на запрещённые прерывания;
   *   2) __disable_irq() - дальше идёт критичная по времени последовательность
   *      формирования кадра, прерывать её нельзя;
   *   3) инвалидирует кэш данных для ADC_VAL/ADC_VAL2 - DMA писал в ОЗУ напрямую,
@@ -3803,9 +3887,11 @@ void DMA2_Stream3_IRQHandler(void)
 
     /* Середина оптической экспозиции нового кадра в тактах SYSCLK (216 МГц):
        1 тик TIM4 (108 МГц) = 2 такта SYSCLK; delay * 2 + (width * 2) / 2 = 2*delay + width. */
-    const uint32_t new_exp_cyccnt = (backlight_width_ticks != 0U)
-        ? (si_cyccnt + 2U * (uint32_t)backlight_delay_ticks + (uint32_t)backlight_width_ticks)
-        : si_cyccnt;
+    const uint32_t si_now = si_cyccnt;              /* одно чтение, один момент времени */
+    const uint32_t delay = backlight_delay_ticks;
+    const uint32_t width = backlight_width_ticks;
+    const uint32_t new_exp_cyccnt =
+        (width != 0U) ? (si_now + 2U * delay + width) : si_now;
 
     /* Конвейер TSL1401CL: завершённый сейчас буфер DMA содержит заряд, накопленный
        два импульса SI назад (перенесён на hold-ёмкости на предыдущем SI и только что считан). */

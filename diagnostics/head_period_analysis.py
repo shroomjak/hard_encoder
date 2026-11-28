@@ -145,7 +145,8 @@ def robust_lowpass_baseline(values, window, med_window=7):
 
     Короткая скользящая медиана отсекает одиночные выбросы (глитч, потерянный
     пакет), затем скользящее среднее окном ~период даёт гладкую оценку уровня.
-    Окна центрированные; на краях записи окно усекается (min_periods=1).
+    Оба окна заданы в отсчётах (а не в единицах оси x), центрированные;
+    на краях записи окно усекается (min_periods=1).
     """
     if window < 3:
         return np.full(len(values), float(np.nanmean(values)))
@@ -185,11 +186,14 @@ def analyze_aligned(sig: SignalData, crossings: np.ndarray, direction: int,
     # смещение из-за вариации угловой скорости: среднее за период взвешено
     # временем пребывания в каждом угле и случайно меняется от периода
     # к периоду) вычитаем гладкий уровень: робастный ФНЧ с окном порядка
-    # одного периода. Окно = медианная длительность периода: при постоянной
+    # одного периода. Окно = медианное число отсчётов на оборот: при постоянной
     # скорости выход фильтра равен среднему профиля за оборот (DC), а
     # гармоники 1x/об и выше остаются в остатке без искажений.
+    # Окно считается именно в отсчётах, а не берётся из lengths: rolling() работает
+    # по наблюдениям, а lengths выражены в единицах оси x (при --x t_us это секунды).
 
-    win = max(int(round(float(np.median(lengths)))) | 1, 3)
+    samples_per_turn = np.diff(np.searchsorted(xs, crossings))
+    win = max(int(round(float(np.median(samples_per_turn)))) | 1, 3)
     baseline = robust_lowpass_baseline(residual, win)
     residual = residual - baseline
 
@@ -381,9 +385,9 @@ def plot_result(p: PeriodProfile, name: str, path: str, unit: str):
     p2p_deg = float(np.nanmax(p.mean) - np.nanmin(p.mean))
     std_avg = float(np.nanmean(p.std))
 
-    axes[0].plot(p.angle_deg, p.mean, 'k', label='Среднее')
+    axes[0].plot(p.angle_deg, p.mean, 'k', label='Среднее', lw=1)
     axes[0].fill_between(p.angle_deg, p.mean - p.std, p.mean + p.std, alpha=.25, label='±СКО')
-    axes[0].axhline(0, color='black', lw=.5, alpha=.5)
+    axes[0].axhline(0, color='black', lw=.25, alpha=.5)
     axes[0].set_title(
         f'{title_label}: период={p.period_samples:.6g} {unit}; оборотов={p.n_periods}; '
         f'размах={p2p_deg:.5f}° ({p2p_deg * 3600:.1f}"); '
@@ -391,14 +395,14 @@ def plot_result(p: PeriodProfile, name: str, path: str, unit: str):
     )
     axes[0].legend()
 
-    axes[1].plot(p.angle_deg, p.std)
+    axes[1].plot(p.angle_deg, p.std, lw=1)
     axes[1].set_ylabel('СКО, град')
 
     for ang_r, _, residual in p.native_rows:
         if len(ang_r):
-            axes[2].plot(ang_r, residual, lw=.5, alpha=.5)
-    axes[2].plot(p.angle_deg, p.mean, 'k', lw=2)
-    axes[2].axhline(0, color='black', lw=.5, alpha=.5)
+            axes[2].plot(ang_r, residual, lw=.25, alpha=.5)
+    axes[2].plot(p.angle_deg, p.mean, 'k', lw=1)
+    axes[2].axhline(0, color='black', lw=.25, alpha=.5)
     axes[2].set_xlim(0.0, 360.0)
     axes[2].set_xticks(np.arange(0.0, 361.0, 30.0))
     axes[2].set_xlabel(p.x_label)

@@ -30,18 +30,25 @@
 #define POLL_ERROR_FRAME       4U
 
 /* Допустимое окно компенсации возраста экспозиции:
- *  - возраст кадра TSL1401CL при периоде ~80 мкс и 2-тактном конвейере составляет ~40..250 мкс;
+ *  - возраст кадра TSL1401CL при периоде ~103 мкс и 2-тактном конвейере на стенде
+ *    составляет ~20..130 мкс (постоянная часть + фаза SNAP внутри периода кадра);
  *    ограничиваем [-500..2500] мкс для защиты от устаревших/невалидных меток;
  *  - интервал между соседними валидными экспозициями головки [500..100000] мкс (0.5..100 мс). */
 #define PC_SYNC_MIN_AGE_US     (-500)
 #define PC_SYNC_MAX_AGE_US     2500
 #define PC_SYNC_MIN_DT_US      500LL
 #define PC_SYNC_MAX_DT_US      100000LL
+#define PC_SYNC_MAX_K 32U
 
 typedef struct {
     bool     valid;
     uint32_t prev_raw_udeg;
     int64_t  prev_exp_us;
+    int64_t omega_q16[PC_SYNC_MAX_K];
+    int64_t omega_sum_q16;
+    uint32_t omega_pos;
+    uint32_t omega_count;
+    uint32_t omega_k;
 } pc_head_sync_t;
 
 typedef struct {
@@ -67,7 +74,7 @@ typedef struct {
  * Доступна напрямую в host unit-тестах без ESP-IDF. */
 void pc_sync_reset_all(pc_head_sync_t state[ENCODER_MAX_ID + 1]);
 uint32_t pc_sync_compensate_udeg(pc_head_sync_t *st, uint32_t raw_udeg,
-                                 uint64_t snap_wire_us, int32_t age_us);
+                                 uint64_t snap_wire_us, int32_t age_us, uint32_t k);
 
 #ifndef PC_LINK_HOST_MATH_ONLY
 /* Запустить буфер (64 КБ) и задачу вывода на Core 1. */
