@@ -340,15 +340,21 @@ __attribute__((aligned(4))) float Temperature;
    132 = 128 рабочих пикселей + служебные отсчёты в начале (первые 2 отбрасываются,
    см. adc_addr = ADC_VAL + 2).                                               */
 //ADC2
-__attribute__((aligned(32))) uint16_t ADC_VAL[144] = {0};
-__attribute__((aligned(32))) uint16_t ADC_VAL2[144] = {0};
+#define TAOS_USE_DCACHE 1
+enum { OPTICAL_LINE_CLOCKS = 164 };
+__attribute__((aligned(32))) uint16_t ADC_VAL[OPTICAL_LINE_CLOCKS] = {0};
+__attribute__((aligned(32))) uint16_t ADC_VAL2[OPTICAL_LINE_CLOCKS] = {0};
 
 uint16_t *adc_addr;
 volatile uint8_t adc_rdy = 0U;
 /* Конвейер меток середины оптической экспозиции TSL1401CL (2 такта SI до DMA буфера, DWT 216 МГц). */
 static volatile uint32_t exp_cyccnt_pipe[2] = {0U, 0U};
 volatile uint32_t buf_x0_exp_cyccnt = 0U;
-volatile uint32_t adc_dropped_frames = 0U;                                                         // ADC frame ready flag (1 = в buf_x0 лежит свежий кадр)
+volatile uint32_t adc_dropped_frames = 0U;
+volatile uint32_t adc_busy_count = 0;
+volatile uint32_t adc_frame_sequence = 0;
+static volatile uint32_t adc_buffer_sequence = 0;
+static volatile uint32_t adc_busy_at_copy = 0;                                                         // ADC frame ready flag (1 = в buf_x0 лежит свежий кадр)
 
 /* ---- Управление яркостью подсветки (АРУ) --------------------------------
    DAC (Digital-to-Analog Converter) - ЦАП. Исторически яркость лазера задавалась
@@ -865,6 +871,36 @@ float cur_ang;
 
 
 float cur_ang_E;
+static uint32_t optical_sequence;
+typedef struct {
+  uint32_t start, peak, base;
+  float fraction, compensation, position;
+} optical_peak_diag;
+typedef struct {
+  uint32_t sequence, sector;
+  float angle;
+  optical_peak_diag edge[2];
+} optical_frame_diag;
+static optical_peak_diag optical_peak;
+static optical_frame_diag optical_current, optical_previous;
+static uint32_t rejected_peaks, rejected_sector, rejected_angle;
+static volatile uint32_t br4_neighbor_recoveries;
+static volatile struct {
+  uint32_t sequence, dma_frame, busy, rejected_peaks, rejected_sector, rejected_angle;
+  float angle;
+} optical_history[64];
+static volatile uint32_t optical_history_end;
+static volatile struct {
+  uint32_t ready;
+  optical_frame_diag before, after;
+  uint16_t pixels[128];
+} optical_jump;
+static volatile struct {
+  uint32_t ready, dma_frame, previous_sequence;
+  uint32_t start[2], peak[2];
+  float position[2];
+  uint16_t raw[128], pixels[128];
+} optical_reject;
 
 
 
@@ -1459,7 +1495,8 @@ float ang_tab[BIT_TAB_SIZE] = {
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_TIM3_Init(void);
-static void MX_TIM4_Init(void);
+static void MX_TIM6_Init(void);
+static void init_hardware_si(void);
 static void MX_DAC_Init(void);
 static void MX_ADC1_Init(void);
 static void MX_ADC2_Init(void);
@@ -1472,7 +1509,7 @@ float mes_piks(uint16_t star_pixel);                                            
 void find_datablock(void);                                                      //finding data bits
 void calc_sector(void);                                                         //calculate sector number
 void err_corr(void);                                                            //error control and correction
-void calc_ang();                                                                //calculate angle
+static int calc_ang(void);                                                      //calculate angle
 
 float INTEGRAL (float *mas, int centor_int);
 float KVADRATURA (float *mas, int centor_int);
@@ -1496,7 +1533,6 @@ uint8_t offset_eeprom_unpack(const uint8_t *image, uint8_t *value);             
 void angk_cal(void);
 static void Backlight_StartFromSI(void);
 static void Backlight_StartTimer(uint16_t ticks);
-static void DelayTim4Ticks(uint16_t ticks);
 
 
 
@@ -1679,29 +1715,35 @@ void find_startpixel(void) {
   * @retval субпиксельная координата центра репера в пикселях (тип float)
   */
 /******************************************************************************/
-    float mes_piks(uint16_t star_pixel) {
-      unsigned short amax_X0 = 0;
-      float mes_pix = 0.0f;
-      max_X0 = (unsigned char)(star_pixel + 10U);
+float mes_piks(uint16_t start_pixel)
+{
+  const unsigned first = start_pixel + 4U;
+  const unsigned end = start_pixel + 16U;
+  unsigned peak_index = first;
+  unsigned peak_level = 0;
 
-      for (unsigned char i = (unsigned char)(star_pixel + 1U);
-           i < (unsigned char)(star_pixel + 19U); i++) {
-        buf_x2[i] = (float)buf_x1[i] * buf_k[i];
-      }
+  optical_peak.start = start_pixel;
+  optical_peak.peak = UINT32_MAX;
 
-      for (unsigned char i = (unsigned char)(star_pixel + 4U);
-           i < (unsigned char)(star_pixel + 16U); i++) {
-        uint16_t temp_X1 = (uint16_t)((int)buf_x2[i]);
-        if (temp_X1 > amax_X0) {
-          amax_X0 = temp_X1;
-          max_X0 = i;
-        }
-      }
+  if (end + 3U > sizeof(buf_x2) / sizeof(buf_x2[0])) {
+    return -1.0f;
+  }
 
-      mes_pix = BR4_C(buf_x2, max_X0);
-
-      return mes_pix;
+  /* BR4 reads three neighbors on either side of the selected peak. */
+  for (unsigned i = first - 3U; i < end + 3U; ++i) {
+    const float value = buf_x1[i] * buf_k[i];
+    if (!(value >= 0.0f && value <= 65535.0f)) {
+      return -1.0f;
     }
+    buf_x2[i] = value;
+    if (i >= first && i < end && (unsigned)value > peak_level) {
+      peak_level = (unsigned)value;
+      peak_index = i;
+    }
+  }
+  optical_peak.peak = peak_level ? peak_index : UINT32_MAX;
+  return peak_level ? BR4_C(buf_x2, peak_index) : -1.0f;
+}
 
 
 
@@ -2113,17 +2155,24 @@ void err_corr(void)
   * @retval none
   */
 /*-----------------------------------------------------------------------------------*/
-void calc_ang() {
+static int calc_ang(void) {
 
-// calc_ang() step
+//  -      
 
 
+  if ((unsigned)sector >= BIT_TAB_SIZE || (unsigned)rsector >= BIT_TAB_SIZE) {
+    return 0;
+  }
   cur_sector=sector;
 
 
     ts_l2=-(s_l1-offset);
     ts_l1=-(s_l2-offset);
     pix_dif=ts_l2-ts_l1;
+    /* Reject coincident optical edges before interpolation. */
+    if (!isfinite(pix_dif) || fabsf(pix_dif) < 0.25f) {
+      return 0;
+    }
     r_angle=ang_tab[rsector];
     l_angle=ang_tab[sector];
     angle_dif=r_angle-l_angle;
@@ -2136,20 +2185,19 @@ void calc_ang() {
     t_l=360-t_l1;
 
 
-// calc_ang() step
-    if (t_l<0) {
-      cur_ang= t_l+360;
-    }
-    else if (t_l>=360) {
-      cur_ang= t_l-360;
-    }
-    else {
-      cur_ang= t_l;
+//    0-360
+    if (t_l < 0.0f) {
+      t_l += 360.0f;
+    } else if (t_l >= 360.0f) {
+      t_l -= 360.0f;
     }
 
-    
-    
-    cur_ang_X= cur_ang;
+    if (!(t_l >= 0.0f && t_l < 360.0f)) {
+      return 0;
+    }
+    cur_ang = t_l;
+    cur_ang_X = t_l;
+    return 1;
 
 }
 
@@ -2230,35 +2278,54 @@ float BR4 (float *mas, int centor_int)
   * @retval дробная координата центра репера
   */
 /*-----------------------------------------------------------------------------------*/
-float BR4_C (float *mas, int centor_int)
+float BR4_C (float *mas, int peak)
 {
-   
-  delta=0;
-  
-  if (mas[centor_int+1] >= mas[centor_int-1]) {
-    g0 = mas[centor_int-2] + mas[centor_int-1] - mas[centor_int+1] - mas[centor_int+2] ;
-    g1 = mas[centor_int-1] + mas[centor_int] - mas[centor_int+2] - mas[centor_int+3];
-  }
-  else {
-    g0 = mas[centor_int-3] + mas[centor_int-2] - mas[centor_int] - mas[centor_int+1];
-    g1 = mas[centor_int-2] + mas[centor_int-1] - mas[centor_int+1] - mas[centor_int+2];
-    centor_int = centor_int - 1;
-    delta=-100;
-  }    
-  if (g0==g1) 
-    g0++;
- 
-  //compensation BR4 (single-precision FPU, без эмуляции double)
-  const float frac = g0 / (g0 - g1);
-  delta += (int)(100.0f * frac) + 100;
+  int use_right = mas[peak+1] >= mas[peak-1];
+  for (unsigned attempt = 0; attempt < 4U; ++attempt, use_right = !use_right) {
+    const int outer = attempt >= 2U;
+    const int base = use_right ? peak + outer : peak - 1 - outer;
+    if (outer) {
+      const int edge = use_right ? peak + 4 : peak - 4;
+      if (edge < 0 || edge >= (int)(sizeof buf_x1 / sizeof buf_x1[0])) {
+        continue;
+      }
+      const float value = buf_x1[edge] * buf_k[edge];
+      if (!(value >= 0.0f && value <= 65535.0f)) {
+        continue;
+      }
+      mas[edge] = value;
+    }
 
-  if (delta >= 1 && delta < 200) {
-    ampl = k_comp * arm_sin_f32((float)(delta - 100) * (M_PI / 50.0f) + phase);
-  } else {
-    ampl = 0.0f;
-  }
+    g0 = mas[base-2] + mas[base-1] - mas[base+1] - mas[base+2];
+    g1 = mas[base-1] + mas[base] - mas[base+2] - mas[base+3];
+    const float denominator = g0 - g1;
+    if (fabsf(denominator) < 1.0f || (outer && !(g0 <= 0.0f && g1 >= 0.0f))) {
+      continue;
+    }
+    const float fraction = g0 / denominator;
+    if (!(fraction >= 0.0f && fraction <= 1.0f)) {
+      continue;
+    }
 
-  return (float)centor_int + frac - ampl;
+    /* The compensation repeats every pixel, including the outer intervals. */
+    delta = use_right ? 0 : -100;
+    delta += 100 * fraction + 100;
+    if (delta >= 1 && delta < 200) {
+      ampl = k_comp * arm_sin_f32((delta-100)*M_PI/50.+phase);
+    } else {
+      ampl = 0;
+    }
+
+    optical_peak.base = base;
+    optical_peak.fraction = fraction;
+    optical_peak.compensation = ampl;
+    optical_peak.position = base + fraction - ampl;
+    if (attempt != 0U) {
+      ++br4_neighbor_recoveries;
+    }
+    return optical_peak.position;
+  }
+  return -1.0f;
 }
 
 
@@ -3006,33 +3073,16 @@ void dac_ctrl(void)
   * @param  ticks длительность задержки в тиках TIM4
   * @retval None
   */
-static void DelayTim4Ticks(uint16_t ticks)
-{
-  if (ticks == 0) ticks = 1;
-
-  LL_TIM_DisableCounter(TIM4);
-  LL_TIM_DisableIT_UPDATE(TIM4);
-  LL_TIM_SetCounter(TIM4, ticks);
-  LL_TIM_ClearFlag_UPDATE(TIM4);
-  LL_TIM_EnableCounter(TIM4);
-
-  while (LL_TIM_IsActiveFlag_UPDATE(TIM4) == 0) {
-    modbus_poll_rx_cyccnt();
-  }
-
-  LL_TIM_DisableCounter(TIM4);
-  LL_TIM_ClearFlag_UPDATE(TIM4);
-  LL_TIM_EnableIT_UPDATE(TIM4);
-}
 
 static void Backlight_StartTimer(uint16_t ticks)
 {
   if (ticks == 0) ticks = 1;
 
-  LL_TIM_DisableCounter(TIM4);
-  LL_TIM_SetCounter(TIM4, ticks);
-  LL_TIM_ClearFlag_UPDATE(TIM4);
-  LL_TIM_EnableCounter(TIM4);
+  LL_TIM_DisableCounter(TIM6);
+  LL_TIM_SetAutoReload(TIM6, (uint32_t)(ticks - 1U));
+  LL_TIM_SetCounter(TIM6, 0);
+  LL_TIM_ClearFlag_UPDATE(TIM6);
+  LL_TIM_EnableCounter(TIM6);
 }
 
 /**
@@ -3046,7 +3096,7 @@ static void Backlight_StartTimer(uint16_t ticks)
   */
 static void Backlight_StartFromSI(void)
 {
-  LL_TIM_DisableCounter(TIM4);
+  LL_TIM_DisableCounter(TIM6);
   LL_GPIO_ResetOutputPin(GPIOA, LL_GPIO_PIN_15);
 
   if (backlight_width_ticks == 0) {
@@ -3200,7 +3250,7 @@ int main(void)
   MX_ADC1_Init();
   MX_ADC2_Init();
   MX_TIM3_Init();
-  MX_TIM4_Init();
+  MX_TIM6_Init();
   MX_I2C3_Init();
 
   init_vars();                                                                  // init variables
@@ -3235,35 +3285,81 @@ int main(void)
       find_startpixel();                                                        // (??? cycles) find 1-st startpixel
 
       s_l1 = mes_piks (startpixel1);                                            // (440 cycles) calculate 1-st subpixel coordinates
+      optical_current.edge[0] = optical_peak;
 
       s_l2 = mes_piks (startpixel2);                                            // (308 cycles) calculate 2-nd subpixel coordinates
+      optical_current.edge[1] = optical_peak;
 
-      find_datablock();                                                         // (??? cycles) finding data bits
-
-      calc_sector();                                                            // (??? cycles) calculate sector number
-
-      err_corr();                                                               // (??? cycles) error control and correction
-
-      /* Угол и все калибровки считаются ТОЛЬКО по достоверному кадру.
-         При errorflag==1 наружу продолжает отдаваться прежнее cur_ang_E.     */
-      if (errorflag == 0U) {
-
-        calc_ang();                                                             // (??? cycles) calculate angle
-        if (!(cur_ang_X >= 0.0f && cur_ang_X < 360.0f)) {
-            errorflag = 1U;
-            sector_history_valid = 0U;
-        }
+      const int valid_edges = s_l1 >= 0.0f && s_l2 > s_l1 && s_l2 <= 127.0f;
+      if (valid_edges) {
+        find_datablock();                                                       // (??? cycles) finding data bits
+        calc_sector();                                                          // (??? cycles) calculate sector number
+        err_corr();                                                             // (??? cycles) error control and correction
+      } else {
+        errorflag = 1U;
       }
-      if (errorflag == 0U){
-        find_avg();                                                             // метрика гладкости и счётчик оборотов
 
-        /* Очередность этапов калибровки (0x14 buf_k -> 0x13 offset -> 0x11/0x12 ang_tab)
-           централизована в мастере ESP32 (workflow.c). Диспетчер головки исполняет
-           ровно один активный автомат за кадр и блокирует одновременный запуск. */
+      if (errorflag == 0U && calc_ang()) {
+        find_avg();
         encoder_calibration_step();
+        cur_ang_E = cur_ang_X;
 
-        cur_ang_E=cur_ang_X;
-
+        if (++optical_sequence == 0U) {
+          optical_sequence = 1U;
+        }
+        if (!optical_history_end) {
+          optical_history[optical_sequence & 63U].sequence = optical_sequence;
+          optical_history[optical_sequence & 63U].dma_frame = adc_buffer_sequence;
+          optical_history[optical_sequence & 63U].busy = adc_busy_at_copy;
+          optical_history[optical_sequence & 63U].rejected_peaks = rejected_peaks;
+          optical_history[optical_sequence & 63U].rejected_sector = rejected_sector;
+          optical_history[optical_sequence & 63U].rejected_angle = rejected_angle;
+          optical_history[optical_sequence & 63U].angle = cur_ang_E;
+          if (optical_jump.ready && optical_sequence - optical_jump.after.sequence >= 16U) {
+            __DMB();
+            optical_history_end = optical_sequence;
+          }
+        }
+        if (!optical_jump.ready) {
+          optical_current.sequence = optical_sequence;
+          optical_current.sector = (uint32_t)sector;
+          optical_current.angle = cur_ang_E;
+          const float step = fabsf(optical_current.angle - optical_previous.angle);
+          if (optical_previous.sequence >= 64U && step >= 0.035f && step <= 0.065f) {
+            optical_jump.before = optical_previous;
+            optical_jump.after = optical_current;
+            for (unsigned i = 0; i < 128U; ++i) {
+              optical_jump.pixels[i] = buf_x1[i];
+            }
+            __DMB();
+            optical_jump.ready = 1U;
+          }
+          optical_previous = optical_current;
+        }
+      } else if (!valid_edges) {
+        ++rejected_peaks;
+        if (!optical_reject.ready && optical_sequence >= 64U) {
+          optical_reject.dma_frame = adc_buffer_sequence;
+          optical_reject.previous_sequence = optical_sequence;
+          optical_reject.start[0] = startpixel1;
+          optical_reject.start[1] = startpixel2;
+          optical_reject.peak[0] = optical_current.edge[0].peak;
+          optical_reject.peak[1] = optical_current.edge[1].peak;
+          optical_reject.position[0] = s_l1;
+          optical_reject.position[1] = s_l2;
+          for (unsigned i = 0; i < 128U; ++i) {
+            optical_reject.raw[i] = buf_x0[i];
+            optical_reject.pixels[i] = buf_x1[i];
+          }
+          __DMB();
+          optical_reject.ready = 1U;
+        }
+      } else if (errorflag) {
+        ++rejected_sector;
+      } else {
+        ++rejected_angle;
+        errorflag = 1U;
+        sector_history_valid = 0U;
       }
 
 
@@ -3488,7 +3584,7 @@ static void MX_ADC2_Init(void)
   LL_DMA_SetMemoryIncMode(DMA2, LL_DMA_STREAM_3, LL_DMA_MEMORY_INCREMENT);
   LL_DMA_SetPeriphSize(DMA2, LL_DMA_STREAM_3, LL_DMA_PDATAALIGN_HALFWORD);
   LL_DMA_SetMemorySize(DMA2, LL_DMA_STREAM_3, LL_DMA_PDATAALIGN_HALFWORD);
-  LL_DMA_SetDataLength(DMA2, LL_DMA_STREAM_3, 132);
+  LL_DMA_SetDataLength(DMA2, LL_DMA_STREAM_3, OPTICAL_LINE_CLOCKS);
   LL_DMA_SetMemoryAddress(DMA2, LL_DMA_STREAM_3, (uint32_t)&ADC_VAL[0]);
   LL_DMA_SetPeriphAddress(DMA2, LL_DMA_STREAM_3, (uint32_t) &ADC2->DR);
   LL_DMA_DisableFifoMode(DMA2, LL_DMA_STREAM_3);
@@ -3567,6 +3663,35 @@ static void MX_ADC2_Init(void)
   * @param None
   * @retval None
   */
+
+static void init_hardware_si(void)
+{
+  LL_APB1_GRP1_EnableClock(LL_APB1_GRP1_PERIPH_TIM4);
+  LL_APB2_GRP1_EnableClock(LL_APB2_GRP1_PERIPH_TIM8);
+
+  TIM4->PSC = 0;
+  TIM4->ARR = 2U * OPTICAL_LINE_CLOCKS - 1U;
+  TIM4->EGR = TIM_EGR_UG;
+  TIM4->CNT = TIM4->ARR - 3U; /* Even phase: first start four TIM3 updates after clock start. */
+  LL_TIM_SetTriggerInput(TIM4, LL_TIM_TS_ITR2);
+  LL_TIM_SetClockSource(TIM4, LL_TIM_CLOCKSOURCE_EXT_MODE1);
+  LL_TIM_SetTriggerOutput(TIM4, LL_TIM_TRGO_UPDATE);
+
+  TIM8->PSC = 0;
+  TIM8->ARR = 95;
+  TIM8->CCR2 = 24; /* At 216 MHz: nominal 111 ns delay, 333 ns high. */
+  TIM8->EGR = TIM_EGR_UG;
+  LL_TIM_OC_SetMode(TIM8, LL_TIM_CHANNEL_CH2, LL_TIM_OCMODE_PWM2);
+  LL_TIM_SetOnePulseMode(TIM8, LL_TIM_ONEPULSEMODE_SINGLE);
+  LL_TIM_SetTriggerInput(TIM8, LL_TIM_TS_ITR2);
+  LL_TIM_SetSlaveMode(TIM8, LL_TIM_SLAVEMODE_TRIGGER);
+  LL_TIM_CC_EnableChannel(TIM8, LL_TIM_CHANNEL_CH2);
+  LL_TIM_EnableAllOutputs(TIM8);
+  LL_GPIO_SetAFPin_0_7(GPIOC, LL_GPIO_PIN_7, LL_GPIO_AF_3);
+  LL_GPIO_SetPinMode(GPIOC, LL_GPIO_PIN_7, LL_GPIO_MODE_ALTERNATE);
+  LL_TIM_EnableCounter(TIM4);
+}
+
 static void MX_TIM3_Init(void)
 {
 
@@ -3624,10 +3749,9 @@ static void MX_TIM3_Init(void)
   HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
 
-  // Enable counter
-  HAL_TIM_Base_Start(&htim3);
-  // Enable output channel 1
-  HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
+  init_hardware_si();
+  LL_TIM_CC_EnableChannel(TIM3, LL_TIM_CHANNEL_CH1);
+  LL_TIM_EnableCounter(TIM3);
 
 
 
@@ -3648,20 +3772,19 @@ static void MX_TIM3_Init(void)
   * @param None
   * @retval None
   */
-static void MX_TIM4_Init(void)
+static void MX_TIM6_Init(void)
 {
-  LL_APB1_GRP1_EnableClock(LL_APB1_GRP1_PERIPH_TIM4);
+  LL_APB1_GRP1_EnableClock(LL_APB1_GRP1_PERIPH_TIM6);
 
-  LL_TIM_DisableCounter(TIM4);
-  LL_TIM_SetPrescaler(TIM4, 0);
-  LL_TIM_SetCounterMode(TIM4, LL_TIM_COUNTERMODE_DOWN);
-  LL_TIM_SetAutoReload(TIM4, 0xFFFF);
-  LL_TIM_SetCounter(TIM4, 0);
-  LL_TIM_ClearFlag_UPDATE(TIM4);
-  LL_TIM_EnableIT_UPDATE(TIM4);
+  LL_TIM_DisableCounter(TIM6);
+  LL_TIM_SetPrescaler(TIM6, 0);
+  LL_TIM_SetAutoReload(TIM6, 0xFFFF);
+  LL_TIM_SetCounter(TIM6, 0);
+  LL_TIM_ClearFlag_UPDATE(TIM6);
+  LL_TIM_EnableIT_UPDATE(TIM6);
 
-  NVIC_SetPriority(TIM4_IRQn, 1);
-  NVIC_EnableIRQ(TIM4_IRQn);
+  NVIC_SetPriority(TIM6_DAC_IRQn, 1);
+  NVIC_EnableIRQ(TIM6_DAC_IRQn);
 }
 /**
   * @brief  DAC (ЦАП) канал 1 -> PA4: аналоговая уставка тока лазера/подсветки.
@@ -3848,77 +3971,44 @@ static void MX_GPIO_Init(void)
   */
 void DMA2_Stream3_IRQHandler(void)
 {
-  /* USER CODE BEGIN DMA2_Stream3_IRQn 0 */
-  if(LL_DMA_IsActiveFlag_TC3(DMA2) == 1)
-  {
-    /* Атомарная последовательность останова TIM3 (T-CLK -> PB11 -> EXTI11 -> ADC2/DMA2),
-       выдержки tqt = 20 мкс и выдачи SI: любое вытеснение до LL_TIM_DisableCounter(TIM3)
-       даёт лишний такт T-CLK и навсегда сдвигает кольцевой DMA-буфер 132 отсчётов
-       относительно пикселя 0 линейки (рост serrcnt1/serrcnt2). Полная длительность
-       обработчика (~22.5 мкс) вдвое меньше байта USART1 на 230400 8E1 (47.74 мкс). */
-    __disable_irq();
-    modbus_poll_rx_cyccnt();
+  if (LL_DMA_IsActiveFlag_TC3(DMA2) == 1) {
     LL_DMA_ClearFlag_TC3(DMA2);
+    modbus_poll_rx_cyccnt();
 
-    if (backlight_timer_state != BACKLIGHT_STATE_IDLE) {
-        backlight_overlap_count++;
-    }
-    SCB_InvalidateDCache_by_Addr((uint32_t *)ADC_VAL,((132*2+31)/32)*32);
-    SCB_InvalidateDCache_by_Addr((uint32_t *)ADC_VAL2,((132*2+31)/32)*32);
-
-    while (!LL_GPIO_IsInputPinSet(GPIOC, LL_GPIO_PIN_6)) {
-    }
-    while (LL_GPIO_IsInputPinSet(GPIOC, LL_GPIO_PIN_6)) {
-    }
-
-    LL_TIM_DisableCounter(TIM3);                                                 // hold T-CLK low for TSL1401 tqt
-    DelayTim4Ticks((uint16_t)TSL1401_TQT_TIM_TICKS);
-
-    LL_GPIO_SetOutputPin(GPIOC, LL_GPIO_PIN_7);
+    const uint32_t primask = __get_PRIMASK();
+    __disable_irq();
     const uint32_t si_cyccnt = KIN1_GetCycleCounter();
     Backlight_StartFromSI();
-    LL_TIM_EnableCounter(TIM3);
 
-    while (!LL_GPIO_IsInputPinSet(GPIOC, LL_GPIO_PIN_6)) {
-    }
-
-    LL_GPIO_ResetOutputPin(GPIOC, LL_GPIO_PIN_7);
-    modbus_poll_rx_cyccnt();
-
-    /* Середина оптической экспозиции нового кадра в тактах SYSCLK (216 МГц):
-       1 тик TIM4 (108 МГц) = 2 такта SYSCLK; delay * 2 + (width * 2) / 2 = 2*delay + width. */
-    const uint32_t si_now = si_cyccnt;              /* одно чтение, один момент времени */
-    const uint32_t delay = backlight_delay_ticks;
-    const uint32_t width = backlight_width_ticks;
     const uint32_t new_exp_cyccnt =
-        (width != 0U) ? (si_now + 2U * delay + width) : si_now;
+        si_cyccnt +
+        (uint32_t)backlight_delay_ticks * 2U +
+        (uint32_t)backlight_width_ticks;
+    const uint32_t frame_exp_cyccnt = exp_cyccnt_pipe[0];
+    exp_cyccnt_pipe[0] = exp_cyccnt_pipe[1];
+    exp_cyccnt_pipe[1] = new_exp_cyccnt;
 
-    /* Конвейер TSL1401CL: завершённый сейчас буфер DMA содержит заряд, накопленный
-       два импульса SI назад (перенесён на hold-ёмкости на предыдущем SI и только что считан). */
-    const uint32_t completed_exp_cyccnt = exp_cyccnt_pipe[1];
-    exp_cyccnt_pipe[1] = exp_cyccnt_pipe[0];
-    exp_cyccnt_pipe[0] = new_exp_cyccnt;
-
-    if (LL_DMA_GetCurrentTargetMem(DMA2, LL_DMA_STREAM_3) == LL_DMA_CURRENTTARGETMEM0) {
-        adc_addr = ADC_VAL2 + 2;
+    if (LL_DMA_GetCurrentTargetMem(DMA2, LL_DMA_STREAM_3) == LL_DMA_CURRENTTARGETMEM1) {
+      adc_addr = &ADC_VAL[0];
     } else {
-        adc_addr = ADC_VAL + 2;
+      adc_addr = &ADC_VAL2[0];
     }
+#if TAOS_USE_DCACHE
+    SCB_InvalidateDCache_by_Addr((uint32_t *)adc_addr, (int32_t)sizeof(ADC_VAL));
+#endif
+    ++adc_frame_sequence;
     if (adc_rdy == 0U) {
-      memcpy(buf_x0, adc_addr, 256);
-      buf_x0_exp_cyccnt = completed_exp_cyccnt;
-      __DMB();
+      memcpy(&buf_x0[0], &adc_addr[2], 256);
+      buf_x0_exp_cyccnt = frame_exp_cyccnt;
+      adc_buffer_sequence = adc_frame_sequence;
+      adc_busy_at_copy = adc_busy_count;
       adc_rdy = 1U;
     } else {
-      adc_dropped_frames++;
+      ++adc_busy_count;
+      ++adc_dropped_frames;
     }
-    modbus_poll_rx_cyccnt();
-    __enable_irq();
+    __set_PRIMASK(primask);
   }
-
-  /* USER CODE END DMA2_Stream3_IRQn 0 */
-  
-
 }
 
 
@@ -3934,11 +4024,11 @@ void DMA2_Stream3_IRQHandler(void)
   * TIM4 на backlight_width_ticks (состояние WIDTH).
   * Состояние WIDTH: истекла длительность вспышки -> выключить светодиод, IDLE.
   */
-void TIM4_IRQHandler(void)
+void TIM6_DAC_IRQHandler(void)
 {
-  if(LL_TIM_IsActiveFlag_UPDATE(TIM4) == 1) {
-    LL_TIM_ClearFlag_UPDATE(TIM4);
-    LL_TIM_DisableCounter(TIM4);
+  if (LL_TIM_IsActiveFlag_UPDATE(TIM6) == 1) {
+    LL_TIM_ClearFlag_UPDATE(TIM6);
+    LL_TIM_DisableCounter(TIM6);
 
     if (backlight_timer_state == BACKLIGHT_STATE_DELAY) {
       LL_GPIO_SetOutputPin(GPIOA, LL_GPIO_PIN_15);
