@@ -1,15 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <BuildDb>
     <Tool>
-        <Name>linker</Name>
-        <Parent>
-            <Path>C:\Users\ilya2\OneDrive\Documents\GitHub\hard_encoder\EWARM\taos\Exe\taos.out</Path>
-            <Output>
-                <Path>C:\Users\ilya2\OneDrive\Documents\GitHub\hard_encoder\EWARM\taos\List\taos.map</Path>
-            </Output>
-        </Parent>
-    </Tool>
-    <Tool>
         <Name>compiler</Name>
         <Parent>
             <Path>C:\Users\ilya2\OneDrive\Documents\GitHub\hard_encoder\Src\main.c</Path>
@@ -21,6 +12,15 @@
             <Path>C:\Users\ilya2\OneDrive\Documents\GitHub\hard_encoder\Src\modbus_port.c</Path>
             <Output>
                 <Path>C:\Users\ilya2\OneDrive\Documents\GitHub\hard_encoder\EWARM\taos\List\Modbus RTU_15542486436518374863.dir\modbus_port.i</Path>
+            </Output>
+        </Parent>
+    </Tool>
+    <Tool>
+        <Name>linker</Name>
+        <Parent>
+            <Path>C:\Users\ilya2\OneDrive\Documents\GitHub\hard_encoder\EWARM\taos\Exe\taos.out</Path>
+            <Output>
+                <Path>C:\Users\ilya2\OneDrive\Documents\GitHub\hard_encoder\EWARM\taos\List\taos.map</Path>
             </Output>
         </Parent>
     </Tool>
