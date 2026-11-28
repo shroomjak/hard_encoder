@@ -952,7 +952,7 @@ int rev_en=0;
 int offset_avg_num=3;
 int start_offset_cal=0;
 int offset_phase=0;
-int offset_cur=0;
+int offset_cur=64;
 float offset_min[128];
 float offset_max[128];
 float offset_minmax[128];
@@ -3061,7 +3061,7 @@ void init_vars() {
   //compensation BR4
   phase=0;
   for (unsigned char j=0;j<200;j++) {
-   delta_cor[j]=0.01f*sin((float)((j-100)*3.1415926f/50.0f+phase));
+   delta_cor[j]=0.01f*arm_sin_f32((float)((j-100)*3.1415926f/50.0f+phase));
   }
 
 
@@ -3137,7 +3137,7 @@ int main(void)
   cycles_max=0;
   
   agc_test_disable = 1U;
-  backlight_width_ticks = 2000;
+  backlight_width_ticks = 1500;
   // Infinite loop
   while (1)
   {
@@ -3803,9 +3803,11 @@ void DMA2_Stream3_IRQHandler(void)
 
     /* Середина оптической экспозиции нового кадра в тактах SYSCLK (216 МГц):
        1 тик TIM4 (108 МГц) = 2 такта SYSCLK; delay * 2 + (width * 2) / 2 = 2*delay + width. */
-    const uint32_t new_exp_cyccnt = (backlight_width_ticks != 0U)
-        ? (si_cyccnt + 2U * (uint32_t)backlight_delay_ticks + (uint32_t)backlight_width_ticks)
-        : si_cyccnt;
+    const uint32_t si_now = si_cyccnt;              /* одно чтение, один момент времени */
+    const uint32_t delay = backlight_delay_ticks;
+    const uint32_t width = backlight_width_ticks;
+    const uint32_t new_exp_cyccnt =
+        (width != 0U) ? (si_now + 2U * delay + width) : si_now;
 
     /* Конвейер TSL1401CL: завершённый сейчас буфер DMA содержит заряд, накопленный
        два импульса SI назад (перенесён на hold-ёмкости на предыдущем SI и только что считан). */
