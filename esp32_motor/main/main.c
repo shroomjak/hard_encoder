@@ -200,8 +200,8 @@ static void tmc_init(void)
     tmc_write(0x00, TMC_GCONF_VALUE);
     vTaskDelay(pdMS_TO_TICKS(10));
 
-    // IHOLD_IRUN: IRUN=28 (~930 мА, vsense=1), IHOLD=14, IHOLDDELAY=1
-    tmc_write(0x10, 0x00011C0EUL);
+    // IHOLD_IRUN: IRUN=16 (~530 мА, vsense=1), IHOLD=14, IHOLDDELAY=1
+    tmc_write(0x10, 0x00011008UL);
     vTaskDelay(pdMS_TO_TICKS(10));
 
     // TPOWERDOWN = 20 (~0.4 с до снижения тока удержания)

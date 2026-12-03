@@ -40,10 +40,12 @@ static const struct {
     const char *instruction;
 } steps[] = {
     {0x14, 0x70, 0x80, "buf_k: rotate uniformly, either direction, 10..40 rpm"},
-    {0x13, 0x50, 0x60, "offset: rotate uniformly, either direction, 10..40 rpm"},
+    //{0x13, 0x50, 0x60, "offset: rotate uniformly, either direction, 10..40 rpm"},
     {0x11, 0x10, 0x20, "ang_tab pass 1: INCREASING angle, 5..20 rpm"},
     {0x12, 0x30, 0x40, "ang_tab pass 2: REVERSE rotation, 5..20 rpm"},
 };
+
+unsigned num_steps = sizeof steps / sizeof steps[0];
 
 /* Разбираем цифры вручную: запрет знаков/hex и проверка границы после каждой
  * цифры исключают переполнение даже при очень длинном ошибочном числе.
@@ -129,9 +131,9 @@ static void abort_calibration(workflow_t *w, const char *reason)
 static void confirm_step(workflow_t *w)
 {
     w->state = WF_CONFIRM;
-    message(w, "CALIB head %u/%u id=%u step %u/4: %s. Type next to confirm, stop to cancel.",
+    message(w, "CALIB head %u/%u id=%u step %u/%u: %s. Type next to confirm, stop to cancel.",
             (unsigned)w->head + 1, (unsigned)w->count, w->ids[w->head],
-            (unsigned)w->step + 1, steps[w->step].instruction);
+            (unsigned)w->step + 1, num_steps, steps[w->step].instruction);
 }
 
 /* Нулевой state соответствует WF_IDLE. seq сохраняется при смене режимов,
@@ -280,7 +282,7 @@ void workflow_tick(workflow_t *w)
         /* Код done может появиться раньше завершения передачи I2C.
          * Ждём оба условия; EEPROM_READY не заменяет проверку CRC после reboot. */
         if (r[0] != steps[w->step].done || r[1] != 1) return;
-        if (++w->step == sizeof steps / sizeof steps[0]) {
+        if (++w->step == num_steps) {
             if (!stop_head(w)) { w->state = WF_IDLE; return; }
             message(w, "CALIB id=%u COMPLETE (4 stages, EEPROM transfer complete)", w->ids[w->head]);
             if (++w->head == w->count) {
