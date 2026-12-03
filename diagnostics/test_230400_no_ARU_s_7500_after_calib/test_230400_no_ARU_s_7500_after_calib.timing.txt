@@ -1,7 +1,0 @@
-POLL_END attempted=125986 delivered=125986 complete=125981 dropped=0 overruns=0 snap_err=0 read_err=0 frame_err=5 period_us=10000
-TIMING dt_us count=125985 min=9885 avg=9999 max=10012 p2p=127
-TIMING snap_us count=125986 min=714 avg=719 max=723 p2p=9
-TIMING poll_us count=125986 min=4935 avg=4992 max=5221 p2p=286
-TIMING head id=1 count=125986 read_min_us=1962 read_avg_us=1989 read_max_us=2070 age_min_us=25 age_avg_us=76 age_max_us=129
-TIMING head id=2 count=125986 read_min_us=1963 read_avg_us=1996 read_max_us=2042 age_min_us=22 age_avg_us=74 age_max_us=127
-POLL_REPORT_DONE
