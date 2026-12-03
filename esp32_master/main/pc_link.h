@@ -44,11 +44,10 @@ typedef struct {
     bool     valid;
     uint32_t prev_raw_udeg;
     int64_t  prev_exp_us;
-    int64_t omega_q16[PC_SYNC_MAX_K];
-    int64_t omega_sum_q16;
-    uint32_t omega_pos;
+    int64_t omega_mean_q16;
     uint32_t omega_count;
     uint32_t omega_k;
+    bool init = false;
 } pc_head_sync_t;
 
 typedef struct {

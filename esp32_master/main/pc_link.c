@@ -21,9 +21,7 @@ void pc_sync_reset_all(pc_head_sync_t state[ENCODER_MAX_ID + 1])
 
 static void pc_sync_clear_window(pc_head_sync_t *st)
 {
-    st->omega_pos = 0U;
-    st->omega_count = 0U;
-    st->omega_sum_q16 = 0;
+    st->st->omega_mean_q16 = 0;
 }
 
 static int64_t pc_sync_div_round(int64_t num, int64_t den)
@@ -79,31 +77,26 @@ uint32_t pc_sync_compensate_udeg(pc_head_sync_t *st,
 
             /* Скорость в мкград/мкс, умноженная на 2^16. */
             const int64_t omega = pc_sync_div_round(
-                d_udeg * PC_SYNC_OMEGA_SCALE, dt_us);
-
-            const uint32_t pos = st->omega_pos;
-            if (st->omega_count == k) {
-                st->omega_sum_q16 -= st->omega_q16[pos];
+                d_udeg << 16, dt_us);
+            
+            int32_t alpha{k > 0 ? (1ULL << 16) / k : (1 << 16)};
+             if (!init) {
+                state = omega;
+                init = true;
             } else {
-                ++st->omega_count;
+                int64_t diff = static_cast<int64_t>(omega) - st->omega_mean_q16;
+                st->omega_mean_q16 += static_cast<int32_t>((diff * alpha + (1 << 15)) >> 16);
             }
-
-            st->omega_q16[pos] = omega;
-            st->omega_sum_q16 += omega;
-            st->omega_pos = (pos + 1U == k) ? 0U : pos + 1U;
 
             int64_t corr;
             if (k == 1U) {
                 /* Исходный расчёт без округления скорости. */
                 corr = pc_sync_div_round(d_udeg * (int64_t)age_us, dt_us);
             } else {
-                const int64_t den = PC_SYNC_OMEGA_SCALE *
-                                    (int64_t)st->omega_count;
-                const int64_t sum = st->omega_sum_q16;
 
                 /* Делим до умножения, чтобы не переполнить int64_t. */
-                corr = (sum / den) * (int64_t)age_us +
-                       pc_sync_div_round((sum % den) * (int64_t)age_us, den);
+                corr = (st->omega_mean_q16 >> 16) * (int64_t)age_us +
+                       (sum & (2 << 16 - 1)) * (int64_t)age_us) >> 16;
             }
 
             int64_t sync = ((int64_t)raw_udeg + corr) % FULL_TURN_UDEG;
