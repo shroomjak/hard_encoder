@@ -776,7 +776,7 @@ float delBR4;
    (см. BR4_C): ошибка имеет вид синусоиды с периодом РОВНО 1 пиксель по дробной
    части координаты. k_comp - амплитуда (в пикселях), phase - фазовый сдвиг.  */
 float phase=0;//0.785;
-float k_comp=0.01;
+float k_comp=0.01f;
 
 
 
@@ -1317,6 +1317,8 @@ float buf_k[128] ={
    перекрывается значением из EEPROM в init_vars(), если сошлась CRC16 и образ
    разобран offset_eeprom_unpack(). Подбирается командой калибровки 0x13.       */
 uint8_t offset=64U;
+
+// сейчас обновление через unpack не происходит!  debug mode
 
 
 
@@ -3267,7 +3269,7 @@ int main(void)
   cycles_max=0;
   
   agc_test_disable = 1U;
-  backlight_width_ticks = 1500;
+  backlight_width_ticks = 2000;
   // Infinite loop
   while (1)
   {

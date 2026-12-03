@@ -69,4 +69,7 @@ esp32_motor/sdkconfig.old
 esp32_motor/dependencies.lock
 
 # EWARM build output
-EWARM\*
+EWARM/*
+EWARM/*
+
+diagnostics/test_*

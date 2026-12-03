@@ -54,6 +54,18 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+/*
+
+| Режим входа STEP | mres | MOTOR_MICROSTEPS | TMC_CHOPCONF_VALUE        | шагов/об | °/шаг (вал) |
+| ---------------- | ---- | ---------------- | ------------------------- | -------- | ----------- |
+| полный шаг       | 8    | 1                | 0x18028055UL (как сейчас) | 200      | 1.8         |
+| 1/2              | 7    | 2                | 0x17028055UL              | 400      | 0.9         |
+| 1/4              | 6    | 4                | 0x16028055UL              | 800      | 0.45        |
+| 1/8              | 5    | 8                | 0x15028055UL              | 1600     | 0.225       |
+
+*/
+
+
 /* ── Пины и константы двигателя ──────────────────────────────────────── */
 #define MOTOR_STEP_PIN       GPIO_NUM_26
 #define MOTOR_DIR_PIN        GPIO_NUM_25
@@ -89,7 +101,7 @@
 /* spreadCycle (1): полный момент на высокой скорости, но мотор шумнее.
  * stealthChop (0): тихо, но автоподстройка тока деградирует на оборотах
  * выше нескольких сотен rpm — для высокоскоростного режима не годится. */
-#define TMC_USE_SPREADCYCLE  1
+#define TMC_USE_SPREADCYCLE  0
 
 /* GCONF: pdn_disable=1 (UART активен), mstep_reg_select=1 (mres из
  * CHOPCONF, а не с пинов), multistep_filt=1 (обязателен для STEP/DIR

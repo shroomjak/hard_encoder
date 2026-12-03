@@ -40,7 +40,7 @@ static const struct {
     const char *instruction;
 } steps[] = {
     {0x14, 0x70, 0x80, "buf_k: rotate uniformly, either direction, 10..40 rpm"},
-    //{0x13, 0x50, 0x60, "offset: rotate uniformly, either direction, 10..40 rpm"},
+    {0x13, 0x50, 0x60, "offset: rotate uniformly, either direction, 10..40 rpm"},
     {0x11, 0x10, 0x20, "ang_tab pass 1: INCREASING angle, 5..20 rpm"},
     {0x12, 0x30, 0x40, "ang_tab pass 2: REVERSE rotation, 5..20 rpm"},
 };
@@ -284,7 +284,7 @@ void workflow_tick(workflow_t *w)
         if (r[0] != steps[w->step].done || r[1] != 1) return;
         if (++w->step == num_steps) {
             if (!stop_head(w)) { w->state = WF_IDLE; return; }
-            message(w, "CALIB id=%u COMPLETE (4 stages, EEPROM transfer complete)", w->ids[w->head]);
+            message(w, "CALIB id=%u COMPLETE (%u stages, EEPROM transfer complete)", w->ids[w->head], num_steps);
             if (++w->head == w->count) {
                 message(w, "CALIB list complete. Verify EEPROM CRC after head reboot via SWD.");
                 w->state = WF_IDLE;
