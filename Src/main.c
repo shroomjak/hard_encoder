@@ -23,11 +23,12 @@
   *   calc_sector()      -> data_byte, rem_sec   (декодирование номера сектора)
   *   err_corr()         -> sector, errorflag    (контроль и коррекция ошибок)
   *   calc_ang()         -> cur_ang_X            (итоговый угол в градусах)
-  *   find_avg()/offset_cal()/angk_cal()/angtab_cal() - самокалибровки
+  *   find_avg() -> encoder_calibration_step()   (диспетчер самокалибровки)
   *
-  * ТЕРМИНЫ (подробно - в docs/main_c_overview.md и docs/angle_math_and_calibration.md):
-  *   ADC/АЦП, DMA, DAC/ЦАП, I2C, EEPROM, GPIO, EXTI, NVIC, DWT,
-  *   HAL/LL - см. словарь терминов в docs/main_c_overview.md.
+  * ТЕРМИНЫ: ADC/АЦП, DAC/ЦАП, I2C, EEPROM, GPIO, DWT расшифрованы в комментариях
+  *   этого файла по месту использования. Аппаратные узлы, прерывания и конвейер
+  *   кадра - docs/main_c_overview.md; математика угла и калибровок -
+  *   docs/angle_math_and_calibration.md.
   ******************************************************************************
   * @attention
   *
@@ -49,6 +50,7 @@
 #include "mb.h"
 #include "modbus_board.h"
 #include "snapshot_registers.h"
+#include "encoder_calibration.h"
 #include "math.h"
 #include "arm_math.h"
 #include  <stdio.h>
@@ -108,17 +110,38 @@
 /* ---- Окно корреляционного поиска репера --------------------------------- */
 
 /* find_startpixel() перебирает i от STARTPIXEL_MIN до STARTPIXEL_MAX-1.
-   Верхняя граница выбрана так, чтобы шаблон, который читает buf_x1[i+69],
-   не вышел за массив из 128 пикселей (57+69 = 126 < 128).                    */
+   Шаблон читает пиксели buf_x1[i .. i+69], то есть весь поиск использует
+   пиксели 6..125 (последний сдвиг 56: 56+69 = 125 < 128).                    */
 #define STARTPIXEL_MIN          6
 #define STARTPIXEL_MAX          57
+
+/* Рабочий диапазон пикселей линейки для калибровки чувствительности buf_k[]:
+   [6..126] (STARTPIXEL_MIN .. STARTPIXEL_MAX + 69). Он с запасом в один пиксель
+   охватывает отсчёты 6..125, участвующие в поиске реперов find_startpixel(), и
+   окно 7..125 субпиксельной оценки mes_piks() / BR4_C() для обоих реперов пары
+   (ядро [max_X0 - 3 .. max_X0 + 3]).
+   Прежний интервал [15..119]/[16..119] оставлял рабочие краевые пиксели 6..15 и
+   120..126 с коэффициентом 1.0 рядом с откалиброванными соседями, создавая
+   ступенчатое искажение профиля репера внутри антисимметричного ядра BR4_C().
+   Пиксели 0 и 127 функцией copy_data() не обновляются. */
+#define ANGK_CAL_PIX_MIN        STARTPIXEL_MIN
+#define ANGK_CAL_PIX_MAX        (STARTPIXEL_MAX + 69)
+/* Нижний порог достоверного пика (защита от деления на 0 -> Inf/NaN в EEPROM)
+   и физические границы коэффициента выравнивания чувствительности buf_k[]. */
+#define ANGK_MIN_VALID_PEAK     50.0f
+#define ANGK_GAIN_MIN           0.25f
+#define ANGK_GAIN_MAX           4.00f
+
+/* Допустимые значения точки съёма offset - целого номера пикселя линейки.
+   Ноль исключён: в прежнем float-образе EEPROM младший байт целого значения
+   равен 0, по этому признаку offset_eeprom_unpack() отличает старый формат.  */
+#define OFFSET_PIX_MIN          1
+#define OFFSET_PIX_MAX          127
 
 /* Пиксель-"водораздел": если найденный репер правее CENTER_PIXEL, он считается
    ПРАВЫМ репером пары, иначе - ЛЕВЫМ. Нужно, чтобы однозначно достроить
    положение второго репера как startpixel +/- SECTOR_SIZE.                   */
 #define CENTER_PIXEL            60
-
-
 
 
 #ifndef M_PI_4
@@ -131,13 +154,6 @@
 #define A 0.0776509570923569
 #define B -0.287434475393028
 #define C (M_PI_4 - A - B)
-
-
-
-
-
-
-
 
 
 
@@ -197,10 +213,12 @@
 
 /* ---- DWT: аппаратный счётчик тактов ядра Cortex-M -----------------------
    DWT (Data Watchpoint and Trace) - отладочный блок ядра. Регистр DWT_CYCCNT
-   считает такты процессора. Здесь он используется как профилировщик: счётчик
-   сбрасывается в начале кадра (DMA2_Stream3_IRQHandler) и читается в конце
-   обработки в main(); cycles_max хранит худший случай. При 216 МГц 1 такт =
-   4.63 нс, бюджет на кадр = время считывания линейки (~80 мкс ~ 17000 тактов).
+   считает такты процессора непрерывно (не сбрасывается) и служит единой шкалой
+   времени головки: по нему ставятся метка середины экспозиции кадра
+   (DMA2_Stream3_IRQHandler) и метка приёма байта SNAP (USART1_IRQHandler), а
+   main() измеряет длительность обработки кадра (cycles, худший случай -
+   cycles_max). При 216 МГц 1 такт = 4.63 нс, 216 тактов = 1 мкс; период кадра
+   линейки ~103 мкс ~ 22000 тактов.
    Доступ идёт прямой записью по абсолютным адресам регистров.                */
 /* DWT (Data Watchpoint and Trace) registers, only exists on ARM Cortex with a DWT unit */
 /*!< DWT Control register */
@@ -213,11 +231,19 @@
 #define KIN1_DEMCR                   (*((volatile uint32_t*)0xE000EDFC))
 /*!< Trace enable bit in DEMCR register */
 #define KIN1_TRCENA_BIT              (1UL<<24)
+/* На ядре Cortex-M7 (STM32F722) регистры DWT заблокированы при холодном старте
+   без подключённого отладчика SWD: необходима разблокировка LAR = 0xC5ACCE55. */
+#define KIN1_DWT_LAR                 (*((volatile uint32_t*)0xE0001FB0))
+#define KIN1_DWT_LSR                 (*((volatile uint32_t*)0xE0001FB4))
+#define KIN1_DWT_LAR_KEY             0xC5ACCE55UL
 
-
-/*!< TRCENA: Enable trace and debug block DEMCR (Debug Exception and Monitor Control Register */
-#define KIN1_InitCycleCounter() \
-  KIN1_DEMCR |= KIN1_TRCENA_BIT
+/*!< TRCENA + CoreSight LAR unlock for Cortex-M7 (only when Software Lock is set) */
+#define KIN1_InitCycleCounter() do { \
+  KIN1_DEMCR |= KIN1_TRCENA_BIT; \
+  if ((KIN1_DWT_LSR & 0x03UL) == 0x03UL) { \
+    KIN1_DWT_LAR = KIN1_DWT_LAR_KEY; \
+  } \
+} while (0)
 /*!< Reset cycle counter */
 #define KIN1_ResetCycleCounter() \
   KIN1_DWT_CYCCNT = 0
@@ -296,7 +322,7 @@ uint8_t lasdac_rdy=0;
    потому что у Cortex-M7 включён кэш данных (D-Cache), а инвалидация кэша
    работает строками по 32 байта (SCB_InvalidateDCache_by_Addr).              */
 //ADC1
-__attribute__((aligned(32))) uint16_t aADCxConvertedData[1];
+__attribute__((aligned(32))) uint16_t aADCxConvertedData[16] = {0};
 __attribute__((aligned(4))) float Vsense;
 __attribute__((aligned(4))) float V25 = 0.76f;
 __attribute__((aligned(4))) float Avg_Slope = 2.5f;
@@ -314,10 +340,21 @@ __attribute__((aligned(4))) float Temperature;
    132 = 128 рабочих пикселей + служебные отсчёты в начале (первые 2 отбрасываются,
    см. adc_addr = ADC_VAL + 2).                                               */
 //ADC2
-__attribute__((aligned(32))) uint16_t ADC_VAL[132] = {0};
-__attribute__((aligned(32))) uint16_t ADC_VAL2[132] = {0};
+#define TAOS_USE_DCACHE 1
+enum { OPTICAL_LINE_CLOCKS = 164 };
+__attribute__((aligned(32))) uint16_t ADC_VAL[OPTICAL_LINE_CLOCKS] = {0};
+__attribute__((aligned(32))) uint16_t ADC_VAL2[OPTICAL_LINE_CLOCKS] = {0};
+
 uint16_t *adc_addr;
-unsigned char adc_rdy;                                                          // ADC frame ready flag (1 = в buf_x0 лежит свежий кадр)
+volatile uint8_t adc_rdy = 0U;
+/* Конвейер меток середины оптической экспозиции TSL1401CL (2 такта SI до DMA буфера, DWT 216 МГц). */
+static volatile uint32_t exp_cyccnt_pipe[2] = {0U, 0U};
+volatile uint32_t buf_x0_exp_cyccnt = 0U;
+volatile uint32_t adc_dropped_frames = 0U;
+volatile uint32_t adc_busy_count = 0;
+volatile uint32_t adc_frame_sequence = 0;
+static volatile uint32_t adc_buffer_sequence = 0;
+static volatile uint32_t adc_busy_at_copy = 0;                                                         // ADC frame ready flag (1 = в buf_x0 лежит свежий кадр)
 
 /* ---- Управление яркостью подсветки (АРУ) --------------------------------
    DAC (Digital-to-Analog Converter) - ЦАП. Исторически яркость лазера задавалась
@@ -328,23 +365,30 @@ unsigned char adc_rdy;                                                          
    buf_k, чтобы яркость не "уползала" в процессе измерений).                  */
 //DAC
 uint8_t backlight_width_en=1;
+volatile uint8_t agc_test_disable = 0U;
 int max_level = MAX_LEVEL_PIX;
 int adc_offset=ADC_OFFSET;
 int max_level_pix = MAX_LEVEL_PIX - ADC_OFFSET;
 uint16_t lasdac=700;                                                            // Laser DAC setpoint (initial value)
 uint32_t lasdac_counter=0;
 uint32_t avg_amaxX_summ=0;
-uint32_t avg_amaxX_num=1000;
+uint32_t avg_amaxX_num=10000;
 uint32_t avg_max_data;
 
 #define BACKLIGHT_STATE_IDLE   0
 #define BACKLIGHT_STATE_DELAY  1
 #define BACKLIGHT_STATE_WIDTH  2
-#define BACKLIGHT_WIDTH_MIN_TICKS 2
-#define BACKLIGHT_WIDTH_MAX_TICKS 9400
+
+#define AGC_LEVEL_LOW   2000U
+#define AGC_LEVEL_HIGH  2400U
+
+#define AGC_WIDTH_MIN_TICKS   500U
+#define AGC_WIDTH_MAX_TICKS  2000U
+
+volatile uint32_t backlight_overlap_count = 0U;
 
 volatile uint16_t backlight_delay_ticks = 1220;
-volatile uint16_t backlight_width_ticks = 2500;
+volatile uint16_t backlight_width_ticks = 2100;
 volatile uint8_t backlight_timer_state = BACKLIGHT_STATE_IDLE;
 
 
@@ -570,6 +614,44 @@ const uint16_t  bit_tab[BIT_TAB_SIZE] = {                                      /
 //454	,
 };
 
+/* Прямая таблица O(1) декодирования 9-битного кода (0..511) в номер сектора (0..143),
+   255 = недопустимый код. Устраняет линейный поиск по bit_tab[144] в calc_sector()
+   и bit_err_corr(), делая время обработки кадра постоянным по углу вала. */
+const uint8_t sector_by_code[512] = {
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 116, 126, 130, 128, 118, 124, 255, 255,
+  255, 255,  55,  33,  51,  49,  53,  91, 255, 255, 132, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255,  18,  16,   6,   4,  20,  22, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255,  83,  71,  69,  81,  79, 114, 108, 100, 102, 112, 110, 255, 255,
+  255, 255, 255, 255,  73,  75, 255,  77, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255,  37,  43,  41,  61,  39, 255, 140, 136, 138, 120, 122, 255, 255,
+  255, 255,  57,  35,  45,  47,  59,  89, 255, 142, 134, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255,   0,  28,  26,  94, 255, 255, 255,  32, 255,  30, 255,
+  255, 255,  12,  14,   8,   2,  10,  24, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255,  85,  65,  67,  63,  87,  96, 106,  98, 104, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 103,  97, 105,  95,  88,  64,  68,  66,  86, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255,  25,  11,   3,   9,  15,  13, 255, 255,
+  255, 255, 143,  31, 255, 255, 255,  93,  27,  29,   1, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 133, 141, 255,  90,  60,  48,  46,  36,  58, 255, 255,
+  255, 255, 121, 119, 137, 135, 139, 255,  40,  62,  42,  44,  38, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255,  76,  74, 255, 255, 255, 255,
+  255, 255, 109, 111, 101,  99, 107, 113,  78,  80,  70,  72,  84,  82, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255,  23,  21,   5,   7,  17,  19, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 131, 255, 255,  92,  54,  50,  52,  34,  56, 255, 255,
+  255, 255, 123, 117, 127, 129, 125, 115, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255
+};
+
 
 
 
@@ -625,7 +707,7 @@ uint16_t bck_pixel;
    и тем вероятнее, что ошибся именно он (используется в calc_sector/bit_err_corr).
    Размер массива (9 строк) должен совпадать с границами циклов в
    find_datablock() и calc_sector(); маска разряда в bit_err_corr() -
-   (0x100 >> badbit_pos). См. docs/angle_math_and_calibration.md, п.5.3.       */
+   (0x100 >> badbit_pos). См. docs/angle_math_and_calibration.md, п.2.3.       */
 int16_t pix[9][2];
 
 
@@ -649,10 +731,10 @@ float pix_size;
 
 
 /* ---- Счётчики контроля ошибок (только для диагностики через отладчик) --
-   sec_cnt  - сколько кадров уже обработано (первые 50 - "прогрев", проверка
-              непрерывности сектора ещё не включена);
-   serrcnt2 - сколько раз запускалась побитовая коррекция;
-   serrcnt1 - сколько раз коррекция НЕ помогла (неисправимая ошибка кадра);
+   serrcnt2 - сколько кадров не прошли первичную проверку в err_corr() (кода
+              нет в таблице либо сектор вне окна соседства);
+   serrcnt1 - сколько из них не удалось исправить (кадр отбракован);
+   sec_cnt, serrcnt, serrcnt3 - не используются (остались от прежних версий);
    errorflag= 1 означает, что угол в этом кадре считать нельзя.               */
 //Sector error control
 unsigned sec_cnt=0;
@@ -694,7 +776,7 @@ float delBR4;
    (см. BR4_C): ошибка имеет вид синусоиды с периодом РОВНО 1 пиксель по дробной
    части координаты. k_comp - амплитуда (в пикселях), phase - фазовый сдвиг.  */
 float phase=0;//0.785;
-float k_comp=0.01;
+float k_comp=0.01f;
 
 
 
@@ -789,6 +871,36 @@ float cur_ang;
 
 
 float cur_ang_E;
+static uint32_t optical_sequence;
+typedef struct {
+  uint32_t start, peak, base;
+  float fraction, compensation, position;
+} optical_peak_diag;
+typedef struct {
+  uint32_t sequence, sector;
+  float angle;
+  optical_peak_diag edge[2];
+} optical_frame_diag;
+static optical_peak_diag optical_peak;
+static optical_frame_diag optical_current, optical_previous;
+static uint32_t rejected_peaks, rejected_sector, rejected_angle;
+static volatile uint32_t br4_neighbor_recoveries;
+static volatile struct {
+  uint32_t sequence, dma_frame, busy, rejected_peaks, rejected_sector, rejected_angle;
+  float angle;
+} optical_history[64];
+static volatile uint32_t optical_history_end;
+static volatile struct {
+  uint32_t ready;
+  optical_frame_diag before, after;
+  uint16_t pixels[128];
+} optical_jump;
+static volatile struct {
+  uint32_t ready, dma_frame, previous_sequence;
+  uint32_t start[2], peak[2];
+  float position[2];
+  uint16_t raw[128], pixels[128];
+} optical_reject;
 
 
 
@@ -886,7 +998,7 @@ int rev_en=0;
 int offset_avg_num=3;
 int start_offset_cal=0;
 int offset_phase=0;
-int offset_cur=0;
+int offset_cur=64;
 float offset_min[128];
 float offset_max[128];
 float offset_minmax[128];
@@ -905,7 +1017,7 @@ int offset_snum=7;
    пикселя i: buf_x2[i] = buf_x1[i] * buf_k[i]. Без него субпиксельный алгоритм
    BR4 даёт смещение, зависящее от того, на какие пиксели попал репер.        */
 int start_angk_cal=0;
-int anglek_phase=0;
+int anglek_phase=101;
 int anglek_cur=0;
 float anglek_minmax[4];
 float anglek_data[4];
@@ -1058,8 +1170,9 @@ int buf_x5_num;
 
 
 /* Попиксельные корректирующие коэффициенты чувствительности (см. angk_cal()).
-   Значения по умолчанию перекрываются содержимым EEPROM в init_vars().
-   Элементы 0..20 оставлены равными 1.0: края линейки в расчёте не участвуют.  */
+   Заводской массив по умолчанию перекрывается содержимым EEPROM в init_vars().
+   При калибровке angk_cal() выравнивает весь рабочий диапазон [6..126],
+   а неиспользуемые края 0..5 и 127 фиксирует равными 1.0.                     */
 float buf_k[128] ={
 
 
@@ -1199,10 +1312,13 @@ float buf_k[128] ={
 
 
 
-/* Точка съёма угла на линейке (в пикселях, дробная). Значение по умолчанию 68
-   перекрывается значением из EEPROM в init_vars(), если его CRC16 сошлась.
-   Подбирается автоматически функцией offset_cal() (команда SPI 0x13).        */
-float  offset=68;
+/* Точка съёма угла на линейке: целый номер пикселя OFFSET_PIX_MIN..OFFSET_PIX_MAX
+   (offset_cal() перебирает её по сетке с шагом 1 пиксель). Значение по умолчанию 64
+   перекрывается значением из EEPROM в init_vars(), если сошлась CRC16 и образ
+   разобран offset_eeprom_unpack(). Подбирается командой калибровки 0x13.       */
+uint8_t offset=64U;
+
+// сейчас обновление через unpack не происходит!  debug mode
 
 
 
@@ -1381,7 +1497,8 @@ float ang_tab[BIT_TAB_SIZE] = {
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_TIM3_Init(void);
-static void MX_TIM4_Init(void);
+static void MX_TIM6_Init(void);
+static void init_hardware_si(void);
 static void MX_DAC_Init(void);
 static void MX_ADC1_Init(void);
 static void MX_ADC2_Init(void);
@@ -1394,7 +1511,7 @@ float mes_piks(uint16_t star_pixel);                                            
 void find_datablock(void);                                                      //finding data bits
 void calc_sector(void);                                                         //calculate sector number
 void err_corr(void);                                                            //error control and correction
-void calc_ang();                                                                //calculate angle
+static int calc_ang(void);                                                      //calculate angle
 
 float INTEGRAL (float *mas, int centor_int);
 float KVADRATURA (float *mas, int centor_int);
@@ -1411,9 +1528,13 @@ float calc (float *mas, int centor_int);
 
 
 void init_vars();
+void angtab_cal(void);
+void offset_cal(void);
+void offset_eeprom_pack(uint8_t value, uint8_t *image);                         //offset -> 4-byte EEPROM image
+uint8_t offset_eeprom_unpack(const uint8_t *image, uint8_t *value);             //4-byte EEPROM image -> offset
+void angk_cal(void);
 static void Backlight_StartFromSI(void);
 static void Backlight_StartTimer(uint16_t ticks);
-static void DelayTim4Ticks(uint16_t ticks);
 
 
 
@@ -1427,8 +1548,9 @@ static void DelayTim4Ticks(uint16_t ticks);
   * @brief  Шаг 1 конвейера: предобработка кадра фотолинейки.
   *
   * Что делает:
-  *   1) вычитает тёмновой уровень adc_offset из каждого пикселя buf_x0 -> buf_x1
-  *      (отрицательные значения обрезаются в 0);
+  *   1) вычитает тёмновой уровень adc_offset из пикселей 1..126 buf_x0 -> buf_x1
+  *      (отрицательные значения обрезаются в 0); крайние пиксели 0 и 127 не
+  *      обрабатываются, buf_x1[0] и buf_x1[127] всегда равны 0;
   *   2) находит max_data и min_data по кадру - они нужны корреляционному
   *      детектору репера в find_startpixel() как опорные уровни "белого"/"чёрного";
   *   3) если идёт калибровка buf_k (anglek_phase < 4), ведёт ПИКОВЫЙ ДЕТЕКТОР
@@ -1440,7 +1562,8 @@ static void DelayTim4Ticks(uint16_t ticks);
   * вторая головка, стоящая зеркально, выдаёт угол в той же системе отсчёта.
   *
   * Цикл идёт шагом 2 (две операции за итерацию) - ручное развёртывание цикла
-  * ради скорости: функция вызывается ~12000 раз в секунду.
+  * ради скорости: функция вызывается на каждый кадр, ~9800 раз в секунду
+  * (период кадра ~102 мкс).
   *
   * @param  none
   * @retval none
@@ -1505,8 +1628,11 @@ void copy_data(void) {
   * сразу ПАРА реперов - это резко снижает вероятность ложного срабатывания на
   * случайном сочетании битов кода. Максимум scor[] и есть положение репера.
   *
-  * Выбор между двумя лучшими кандидатами идёт не по самому scor, а по
-  * "остроте" пика: scor_max = 2*scor[p] - scor[p-1] - scor[p+1] + scor[p];
+  * Кандидатов два: max1_pos - максимум scor[] и max2_pos - лучшее значение
+  * scor[] ЛЕВЕЕ максимума (предыдущий рекорд при проходе слева направо; часто
+  * это соседняя точка на склоне того же пика, пики правее максимума не
+  * рассматриваются). Из двух выбирается не больший scor, а более "острый" пик:
+  * scor_max = 2*scor[p] - scor[p-1] - scor[p+1] + scor[p];
   * настоящий репер даёт узкий пик, ложный - размытый.
   *
   * Затем по правилу CENTER_PIXEL достраивается второй репер пары:
@@ -1517,32 +1643,31 @@ void copy_data(void) {
   */
 /*-----------------------------------------------------------------------------------*/
 void find_startpixel(void) {
-        
-  //find main startpixel
-  max1_cor=0;
-  max2_cor=0;
-  for (unsigned char i=STARTPIXEL_MIN;i<STARTPIXEL_MAX;i++) {               //build correlation table for startpixel
+  /* Префиксные суммы кадра позволяют вычислить точную двухреперную корреляцию
+     за фиксированное время O(1) на сдвиг (10 сложений вместо 36 обращений к ОЗУ). */
+  int32_t pref[129];
+  pref[0] = 0;
+  for (int k = 0; k < 128; k++) {
+    pref[k + 1] = pref[k] + (int32_t)buf_x1[k];
+  }
+  const int32_t base_score = 30 * (int32_t)max_data - 6 * (int32_t)min_data;
+  scor[STARTPIXEL_MIN - 1] = 0;
+  scor[STARTPIXEL_MAX] = 0;
 
-    scor[i]=(max_data-buf_x1[i+0])+(max_data-buf_x1[i+1])+(max_data-buf_x1[i+2])+(max_data-buf_x1[i+3])
-      +(max_data-buf_x1[i+4])+(max_data-buf_x1[i+5])+(max_data-buf_x1[i+6])+(max_data-buf_x1[i+7])
-        +(max_data-buf_x1[i+8])+(max_data-buf_x1[i+9])
-          +(buf_x1[i+10]-min_data)+(buf_x1[i+11]-min_data)+(buf_x1[i+12]-min_data)
-            +(max_data-buf_x1[i+14])+(max_data-buf_x1[i+15])
-              +(max_data-buf_x1[i+16])+(max_data-buf_x1[i+17])+(max_data-buf_x1[i+18])
-
-    +(max_data-buf_x1[i+51])+(max_data-buf_x1[i+52])+(max_data-buf_x1[i+53])+(max_data-buf_x1[i+54])
-      +(max_data-buf_x1[i+55])+(max_data-buf_x1[i+56])+(max_data-buf_x1[i+57])+(max_data-buf_x1[i+58])
-        +(max_data-buf_x1[i+59])+(max_data-buf_x1[i+60])
-          +(buf_x1[i+61]-min_data)+(buf_x1[i+62]-min_data)+(buf_x1[i+63]-min_data)
-            +(max_data-buf_x1[i+65])+(max_data-buf_x1[i+66])
-              +(max_data-buf_x1[i+67])+(max_data-buf_x1[i+68])+(max_data-buf_x1[i+69]); 
-
-    if(scor[i]>max1_cor) {                                                      //find maximum correlation for startpixel
-      max1_cor=scor[i];
-      max2_pos=max1_pos;
-      max1_pos=i;
-    }  
-          
+  max1_cor = 0;
+  max2_cor = 0;
+  max1_pos = STARTPIXEL_MIN;
+  max2_pos = STARTPIXEL_MIN;
+  for (unsigned char i = STARTPIXEL_MIN; i < STARTPIXEL_MAX; i++) {
+    const int32_t t1 = pref[i] - 2 * pref[i + 10] + pref[i + 13] + pref[i + 14] - pref[i + 19];
+    const int32_t t2 = pref[i + 51] - 2 * pref[i + 61] + pref[i + 64] + pref[i + 65] - pref[i + 70];
+    const int32_t s = base_score + t1 + t2;
+    scor[i] = s;
+    if (s > max1_cor) {
+      max1_cor = s;
+      max2_pos = max1_pos;
+      max1_pos = i;
+    }
   }
 
   scor_max1=(scor[max1_pos]-scor[max1_pos-1])+(scor[max1_pos]-scor[max1_pos+1])+scor[max1_pos];
@@ -1581,36 +1706,46 @@ void find_startpixel(void) {
   * Поэтому положение светлого пятна репера уточняется до сотых долей пикселя.
   *
   * Порядок действий:
-  *   1) в окне [star_pixel+4, star_pixel+16) формируется скорректированный
-  *      профиль buf_x2[i] = buf_x1[i] * buf_k[i] (buf_k компенсирует разброс
-  *      чувствительности пикселей);
-  *   2) находится max_X0 - индекс самого яркого пикселя окна;
-  *   3) BR4_C() по 4-6 отсчётам вокруг max_X0 вычисляет дробную координату
-  *      центра пятна.
+  *   1) в расширенном окне [star_pixel+1, star_pixel+19) формируется профиль
+  *      buf_x2[i] = buf_x1[i] * buf_k[i], полностью покрывающий 6-точечное ядро
+  *      BR4_C [max_X0 - 3 .. max_X0 + 3] при любом положении пика внутри окна;
+  *   2) в окне репера [star_pixel+4, star_pixel+16) находится индекс максимума max_X0;
+  *   3) BR4_C() вычисляет дробную координату центра пятна без обращения к
+  *      устаревшим отсчётам прошлых кадров или неоткалиброванным пикселям.
   *
   * @param  star_pixel целочисленная оценка начала репера (startpixel1/startpixel2)
   * @retval субпиксельная координата центра репера в пикселях (тип float)
   */
 /******************************************************************************/
-    float mes_piks(uint16_t star_pixel){                                                      
-      short unsigned amax_X0=0;
-      float mes_pix = 0;
-                    
-      for (unsigned char i=star_pixel+4;i<star_pixel+16;i++) {
-           
-        buf_x2[i]=buf_x1[i]*buf_k[i];
-      
-        uint16_t temp_X1 = (int) buf_x2[i];
-        if ( temp_X1 > amax_X0 ) { 
-          amax_X0=temp_X1;
-          max_X0 = i;
-        }    
-      }
-        
-      mes_pix = BR4_C (buf_x2, max_X0);
+float mes_piks(uint16_t start_pixel)
+{
+  const unsigned first = start_pixel + 4U;
+  const unsigned end = start_pixel + 16U;
+  unsigned peak_index = first;
+  unsigned peak_level = 0;
 
-      return (mes_pix);
+  optical_peak.start = start_pixel;
+  optical_peak.peak = UINT32_MAX;
+
+  if (end + 3U > sizeof(buf_x2) / sizeof(buf_x2[0])) {
+    return -1.0f;
+  }
+
+  /* BR4 reads three neighbors on either side of the selected peak. */
+  for (unsigned i = first - 3U; i < end + 3U; ++i) {
+    const float value = buf_x1[i] * buf_k[i];
+    if (!(value >= 0.0f && value <= 65535.0f)) {
+      return -1.0f;
     }
+    buf_x2[i] = value;
+    if (i >= first && i < end && (unsigned)value > peak_level) {
+      peak_level = (unsigned)value;
+      peak_index = i;
+    }
+  }
+  optical_peak.peak = peak_level ? peak_index : UINT32_MAX;
+  return peak_level ? BR4_C(buf_x2, peak_index) : -1.0f;
+}
 
 
 
@@ -1634,13 +1769,12 @@ void find_startpixel(void) {
   */
 /*-----------------------------------------------------------------------------------*/
 unsigned short get_pix(float pos) {
-  if((pos<0)||(pos>127)) return -1;
-  int left=(int)floor(pos);
-  int right=(int)ceil(pos);
-  float k=pos-left;
-  int dif=(int)((buf_x1[right]-buf_x1[left])*k);
-  return (dif+buf_x1[left]);
-
+  if ((pos < 0.0f) || (pos > 127.0f)) return (unsigned short)-1;
+  int left = (int)pos;
+  int right = (left < 127) ? (left + 1) : 127;
+  float k = pos - (float)left;
+  int dif = (int)((float)((int)buf_x1[right] - (int)buf_x1[left]) * k);
+  return (unsigned short)(dif + (int)buf_x1[left]);
 }
 
 
@@ -1727,67 +1861,41 @@ void find_datablock(void) {
   *      Это "мягкое решение" (soft decision), оно используется bit_err_corr().
   *   2) СБОРКА КОДА: бит = 1, если pix[i][1] > pix[i][0]; биты пакуются
   *      старшим вперёд, начиная с маски 0x100 (9 бит) -> data_byte.
-  *   3) ПОИСК В ТАБЛИЦЕ bit_tab[]: линейный перебор 144 значений;
-  *      rem_sec = найденный индекс (= номер сектора) или 255, если кода нет
-  *      в таблице (это признак ошибки чтения).
+  *   3) ДЕКОДИРОВАНИЕ: одно обращение к таблице sector_by_code[512] (обратной
+  *      к bit_tab[]); rem_sec = номер сектора 0..143 или 255, если такого кода
+  *      на диске нет (это признак ошибки чтения).
   *
-  * Границы всех трёх циклов равны 9 - числу информационных бит и размеру
-  * массива pix[9][2]. Индексация согласована с bit_err_corr(): биту с индексом
-  * badbit_pos соответствует маска (0x100 >> badbit_pos).
+  * Действия 1 и 2 выполняются в одном цикле из 9 шагов - по числу информационных
+  * бит и размеру массива pix[9][2]. Индексация согласована с bit_err_corr(): биту
+  * с индексом badbit_pos соответствует маска (0x100 >> badbit_pos).
   *
   * @param  none
   * @retval none
   */
 /*-----------------------------------------------------------------------------------*/
 void calc_sector(void) {
+        /* Единый проход фиксированной длины (9 бит): одновременно пакуем 9-битное
+           слово data_byte и находим наименее достоверный разряд badbit_pos.
+           Декодирование в номер сектора выполняется за O(1) обращением к
+           таблице sector_by_code[512] без итеративного перебора bit_tab[]. */
+        int tmin = 1000000;
+        int min_idx = 0;
+        uint16_t cur_data = 0U;
 
-
-        //search for possible error bit
-        /* Поиск самого ненадёжного бита: минимум |pix[i][1]-pix[i][0]|.
-           Границы цикла ДОЛЖНЫ совпадать с числом информационных бит (9),
-           которое заполняет find_datablock(), и с размером массива pix[9][2].
-           Ранее здесь стояло i<11 (наследие 11-битного варианта кода) - читались
-           элементы pix[9] и pix[10] за границей массива, и badbit_pos мог
-           указать на несуществующий бит. Исправлено. */
-        int tmp1;
-        int tmin=1000000;                                                       
-        int min=0;
-        for (int i=0;i<9;i++) {
-          tmp1=pix[i][1]-pix[i][0];
-          if (tmp1<0) tmp1=-tmp1;
-          if(tmp1<tmin) {
-            tmin=tmp1;
-            min=i;
-          }
-        }
-        badbit_pos=min;
-        badbit_value=tmin;
-
-
-        //reading code byte
-        uint16_t cur_data=0;
-        uint16_t bit_pos=0x100;
-        for (int i=0;i<9;i++) {
-          if (pix[i][1]>pix[i][0]) {
-            cur_data=cur_data|bit_pos;
-          }
-          bit_pos=bit_pos>>1;
-        }
-        data_byte=cur_data;
-
-
-        //searching code table
-        uint8_t tmp_pos2=255;
-        for (unsigned char j=0;j<BIT_TAB_SIZE;j++) {
-          if (bit_tab[j]==data_byte) {
-            tmp_pos2=j;
-            break;
+        for (int i = 0; i < 9; i++) {
+          int diff = (int)pix[i][1] - (int)pix[i][0];
+          cur_data = (uint16_t)((cur_data << 1) | (uint16_t)(diff > 0));
+          int abs_diff = (diff < 0) ? -diff : diff;
+          if (abs_diff < tmin) {
+            tmin = abs_diff;
+            min_idx = i;
           }
         }
 
-        rem_sec=tmp_pos2;
-
-      
+        badbit_pos = min_idx;
+        badbit_value = tmin;
+        data_byte = cur_data;
+        rem_sec = sector_by_code[cur_data & 0x1FFU];
 }
 
 
@@ -1807,7 +1915,7 @@ void calc_sector(void) {
   *
   * cursec = rem_sec, lsec = cursec-1, rsec = cursec+1 (с заворотом по модулю 144).
   * Тройка {lsec, cursec, rsec} - это "окно доверия" для СЛЕДУЮЩЕГО кадра:
-  * за один кадр (около 80 мкс) вал физически не может уйти более чем на сектор,
+  * за один кадр (около 103 мкс) вал физически не может уйти более чем на сектор,
   * поэтому любой номер вне этого окна трактуется как ошибка чтения.
   *
   * @param  none
@@ -1897,49 +2005,31 @@ void startpixel_err_corr(void) {
   *
   * Алгоритм "flip the least reliable bit": если запас надёжности худшего бита
   * badbit_value меньше порога 1000 отсчётов АЦП, считаем, что ошибся именно он,
-  * инвертируем соответствующий разряд data_byte и повторяем поиск в bit_tab[].
-  * Это простейший вариант декодирования по мягкому решению (Chase-1).
+  * инвертируем соответствующий разряд data_byte и заново берём номер сектора
+  * из sector_by_code[512]. Это простейший вариант декодирования по мягкому
+  * решению (Chase-1). Попал ли исправленный номер в окно соседства, проверяет
+  * вызывающая err_corr(); при badbit_value >= 1000 функция ничего не меняет.
   *
   * Маска разряда: (0x100 >> badbit_pos) - код 9-битный, старший значащий
   * разряд 0x100 соответствует pix[0] (см. упаковку в calc_sector()).
-  * Порог 1000 - эмпирический, зависит от амплитуды сигнала (её удерживает
-  * АРУ подсветки около MAX_LEVEL_PIX = 3700, т.е. 1000 ~ 27 % размаха).
+  * Порог 1000 - эмпирический, в отсчётах АЦП (шкала 0..4095), и зависит от
+  * амплитуды сигнала. В текущей сборке АРУ подсветки выключена, амплитуду
+  * задаёт фиксированная длительность вспышки (см. main()).
   *
   * @param  none
   * @retval none
   */
 /*-----------------------------------------------------------------------------------*/
 void bit_err_corr(void) {
-
-            if(badbit_value<1000) {                                             //error bit correction
-
-              /* Инверсия самого ненадёжного бита (Chase-1).
-                 calc_sector() пакует биты так: pix[0] -> 0x100 (старший),
-                 pix[1] -> 0x080, ... pix[8] -> 0x001. Значит маска разряда с
-                 индексом badbit_pos равна (0x100 >> badbit_pos).
-                 Ранее здесь стоял switch с масками, начинавшимися с 0x400
-                 (наследие 11-битного варианта кода): инвертировался разряд,
-                 сдвинутый на 2 позиции относительно признанного ненадёжным,
-                 из-за чего коррекция почти никогда не срабатывала. Исправлено.
-                 Проверка диапазона - защитная: при i<9 в calc_sector()
-                 badbit_pos всегда лежит в 0..8.                              */
-              if ( (badbit_pos>=0) && (badbit_pos<9) ) {
-                data_byte = data_byte ^ (uint16_t)(0x100 >> badbit_pos);
+            /* Побитовая коррекция Chase-1 за строго константное время O(1):
+               инвертируем наименее надёжный бит и сразу индексируем sector_by_code[512]
+               без линейного сканирования bit_tab[144]. */
+            if (badbit_value < 1000) {
+              if ((badbit_pos >= 0) && (badbit_pos < 9)) {
+                data_byte = (uint16_t)(data_byte ^ (uint16_t)(0x100U >> (uint32_t)badbit_pos));
               }
-
-              uint8_t tmp_pos=255;
-              for (unsigned char j=0;j<BIT_TAB_SIZE;j++) {
-                if (bit_tab[j]==data_byte) {
-                  tmp_pos=j;
-                  break;
-                }
-              }
-
-              rem_sec=tmp_pos;
-
-          }
-
-
+              rem_sec = sector_by_code[data_byte & 0x1FFU];
+            }
 }
 
 
@@ -1955,98 +2045,88 @@ void bit_err_corr(void) {
 /**
   * @brief  Шаг 6 конвейера: контроль достоверности и коррекция ошибок.
   *
-  * РЕЖИМ ПРОГРЕВА (первые 50 кадров, sec_cnt < 50): истории ещё нет, любой
-  * прочитанный номер принимается на веру, errorflag сбрасывается.
+  * Кадр ПРИНИМАЕТСЯ, если код найден в таблице (rem_sec < 144) и при этом
+  *   - истории нет (sector_history_valid == 0: первый кадр после включения
+  *     или после отбракованного кадра) - номер принимается без проверки, либо
+  *   - номер попал в окно соседства {lsec, cursec, rsec} предыдущего
+  *     принятого кадра.
   *
-  * РАБОЧИЙ РЕЖИМ:
-  *   если rem_sec == 255 (кода нет в таблице) ИЛИ rem_sec не попал в окно
-  *   доверия {lsec, cursec, rsec}:
-  *       serrcnt2++ ; bit_err_corr()   - пробуем исправить худший бит;
-  *       если и после этого номер вне окна:
-  *           serrcnt1++ ; errorflag = 1 - кадр признан недостоверным,
-  *           угол в этом кадре НЕ пересчитывается (см. main()),
-  *           но окно доверия всё равно переустанавливается на новый номер,
-  *           иначе головка навсегда "залипнет" после реального проскока.
-  *   иначе save_sector().
+  * Иначе serrcnt2++ и, если история есть, одна попытка bit_err_corr():
+  * при badbit_value < 1000 инвертируется наименее надёжный бит; кадр
+  * принимается, только если новый номер попал в окно соседства, иначе
+  * data_byte и rem_sec возвращаются к исходным.
   *
-  * Итог: sector / lsector / rsector - то, чем пользуется calc_ang().
+  * Если кадр так и не принят: serrcnt1++, errorflag = 1, история сбрасывается
+  * (sector_history_valid = 0). sector / lsector / rsector и окно соседства
+  * остаются от последнего принятого кадра, угол в этом кадре НЕ пересчитывается
+  * (см. main()), а следующий кадр с допустимым кодом принимается без проверки
+  * соседства - так головка не "залипает" после реального проскока.
+  *
+  * Если кадр принят: save_sector() обновляет окно соседства, errorflag = 0;
+  * sector / lsector / rsector - то, чем пользуется calc_ang().
   *
   * @param  none
   * @retval none
   */
 /*-----------------------------------------------------------------------------------*/
-void err_corr(void) {
 
-        
-        if ( (sec_cnt<50) ) {                                                   //if less then 50 measurements
+/* История пригодна только после принятого кадра. Сбрасывается здесь при
+   отбраковке кадра и в main(), если вычисленный угол вышел из [0, 360). */
+static uint8_t sector_history_valid = 0U;
 
-          sec_cnt++;
-          
-          cursec=rem_sec;                                                       //save current sector
-          if(rem_sec==0) {                                                      //find left sector
-            lsec=BIT_TAB_SIZE-1;
-          }
-          else {
-              lsec=rem_sec-1;
-          }
-          if(rem_sec==BIT_TAB_SIZE-1) {                                         //find right sector
-            rsec=0;
-          }
-          else {
-            rsec=rem_sec+1;
-          }  
-          errorflag=0;                                                          //clear error flag
+void err_corr(void)
+{
+    const uint8_t raw_sec = rem_sec;
+    uint8_t accepted = 0U;
 
-      
+    errorflag = 1U;
+
+    /* Обычный кадр либо первое измерение после разрыва. */
+    if (raw_sec < BIT_TAB_SIZE) {
+        if ((!sector_history_valid) ||
+            (raw_sec == cursec) ||
+            (raw_sec == lsec) ||
+            (raw_sec == rsec)) {
+            accepted = 1U;
         }
-        else {                                                                  //if more then 50 measurements
-     
-          if( (rem_sec==255) || ((rem_sec!=cursec)&&(rem_sec!=lsec)&&(rem_sec!=rsec)) ) { //if error found
+    }
 
-            serrcnt2++;                                                         //increment bit error counter
-            bit_err_corr();                                                     //bit error correction
+    if (!accepted) {
+        serrcnt2++;
 
-            if( (rem_sec==255) || ((rem_sec!=cursec)&&(rem_sec!=lsec)&&(rem_sec!=rsec)) ) { //if error found
-              serrcnt1++;                                                       //increment unrecoverable error counter
-              errorflag=1;                                                      //set error flag
-
-              cursec=rem_sec;                                                   //save current sector
-              if(rem_sec==0) {                                                  //find left sector
-                lsec=BIT_TAB_SIZE-1;
-              }
-              else {
-                  lsec=rem_sec-1;
-              }
-              if(rem_sec==BIT_TAB_SIZE-1) {                                     //find right sector
-                rsec=0;
-              }
-              else {
-                rsec=rem_sec+1;
-              }
-
+        /* Корректировать можно только относительно действительной истории.
+           Вызываем O(1) bit_err_corr(); при непопадании в окно откатываем data_byte. */
+        if (sector_history_valid) {
+            const uint16_t saved_code = data_byte;
+            bit_err_corr();
+            if ((rem_sec == cursec) || (rem_sec == lsec) || (rem_sec == rsec)) {
+                accepted = 1U;
+            } else {
+                data_byte = saved_code;
+                rem_sec = raw_sec;
             }
-            else {
-              save_sector();                                                    //save sector
-            }
+        }
+    }
 
-          }
-          else {                                                                //if no errors
-            save_sector();                                                      //save sector
-          }
+    if (!accepted) {
+        serrcnt1++;
+        sector_history_valid = 0U;
 
-         }
-        
-        sector=cursec;
-        lsector=lsec;
-        rsector=rsec;
-        
-        
+        /* cursec/lsec/rsec и sector/lsector/rsector
+           остаются от последнего принятого измерения. */
+        return;
+    }
+
+    /* Сюда попадают только номера 0..BIT_TAB_SIZE-1. */
+    save_sector();
+
+    sector  = cursec;
+    lsector = lsec;
+    rsector = rsec;
+  
+    sector_history_valid = 1U;
+    errorflag = 0U;
 }
-
-
-
-
-
 
 
 
@@ -2077,17 +2157,24 @@ void err_corr(void) {
   * @retval none
   */
 /*-----------------------------------------------------------------------------------*/
-void calc_ang() {
+static int calc_ang(void) {
 
-// calc_ang() step
+//  -      
 
 
+  if ((unsigned)sector >= BIT_TAB_SIZE || (unsigned)rsector >= BIT_TAB_SIZE) {
+    return 0;
+  }
   cur_sector=sector;
 
 
     ts_l2=-(s_l1-offset);
     ts_l1=-(s_l2-offset);
     pix_dif=ts_l2-ts_l1;
+    /* Reject coincident optical edges before interpolation. */
+    if (!isfinite(pix_dif) || fabsf(pix_dif) < 0.25f) {
+      return 0;
+    }
     r_angle=ang_tab[rsector];
     l_angle=ang_tab[sector];
     angle_dif=r_angle-l_angle;
@@ -2100,20 +2187,19 @@ void calc_ang() {
     t_l=360-t_l1;
 
 
-// calc_ang() step
-    if (t_l<0) {
-      cur_ang= t_l+360;
-    }
-    else if (t_l>=360) {
-      cur_ang= t_l-360;
-    }
-    else {
-      cur_ang= t_l;
+//    0-360
+    if (t_l < 0.0f) {
+      t_l += 360.0f;
+    } else if (t_l >= 360.0f) {
+      t_l -= 360.0f;
     }
 
-    
-    
-    cur_ang_X= cur_ang;
+    if (!(t_l >= 0.0f && t_l < 360.0f)) {
+      return 0;
+    }
+    cur_ang = t_l;
+    cur_ang_X = t_l;
+    return 1;
 
 }
 
@@ -2194,35 +2280,54 @@ float BR4 (float *mas, int centor_int)
   * @retval дробная координата центра репера
   */
 /*-----------------------------------------------------------------------------------*/
-float BR4_C (float *mas, int centor_int)
+float BR4_C (float *mas, int peak)
 {
-   
-  delta=0;
-  
-  if (mas[centor_int+1] >= mas[centor_int-1]) {
-    g0 = mas[centor_int-2] + mas[centor_int-1] - mas[centor_int+1] - mas[centor_int+2] ;
-    g1 = mas[centor_int-1] + mas[centor_int] - mas[centor_int+2] - mas[centor_int+3];
-  }
-  else {
-    g0 = mas[centor_int-3] + mas[centor_int-2] - mas[centor_int] - mas[centor_int+1];
-    g1 = mas[centor_int-2] + mas[centor_int-1] - mas[centor_int+1] - mas[centor_int+2];
-    centor_int = centor_int - 1;
-    delta=-100;
-  }    
-  if (g0==g1) 
-    g0++;
- 
- //compensation BR4
-  delta+=100*g0/(g0-g1)+100; 
-  
-//  if(delta>=1 && delta<200) ampl=delta_cor[delta];
-//  else ampl=0.;
-  if(delta>=1 && delta<200) ampl=k_comp*arm_sin_f32((delta-100)*M_PI/50.+phase);
-  else ampl=0;
-  
-  //ampl=0;
+  int use_right = mas[peak+1] >= mas[peak-1];
+  for (unsigned attempt = 0; attempt < 4U; ++attempt, use_right = !use_right) {
+    const int outer = attempt >= 2U;
+    const int base = use_right ? peak + outer : peak - 1 - outer;
+    if (outer) {
+      const int edge = use_right ? peak + 4 : peak - 4;
+      if (edge < 0 || edge >= (int)(sizeof buf_x1 / sizeof buf_x1[0])) {
+        continue;
+      }
+      const float value = buf_x1[edge] * buf_k[edge];
+      if (!(value >= 0.0f && value <= 65535.0f)) {
+        continue;
+      }
+      mas[edge] = value;
+    }
 
-  return centor_int+g0/(g0-g1) - ampl;
+    g0 = mas[base-2] + mas[base-1] - mas[base+1] - mas[base+2];
+    g1 = mas[base-1] + mas[base] - mas[base+2] - mas[base+3];
+    const float denominator = g0 - g1;
+    if (fabsf(denominator) < 1.0f || (outer && !(g0 <= 0.0f && g1 >= 0.0f))) {
+      continue;
+    }
+    const float fraction = g0 / denominator;
+    if (!(fraction >= 0.0f && fraction <= 1.0f)) {
+      continue;
+    }
+
+    /* The compensation repeats every pixel, including the outer intervals. */
+    delta = use_right ? 0 : -100;
+    delta += 100 * fraction + 100;
+    if (delta >= 1 && delta < 200) {
+      ampl = k_comp * arm_sin_f32((delta-100)*M_PI/50.+phase);
+    } else {
+      ampl = 0;
+    }
+
+    optical_peak.base = base;
+    optical_peak.fraction = fraction;
+    optical_peak.compensation = ampl;
+    optical_peak.position = base + fraction - ampl;
+    if (attempt != 0U) {
+      ++br4_neighbor_recoveries;
+    }
+    return optical_peak.position;
+  }
+  return -1.0f;
 }
 
 
@@ -2289,33 +2394,25 @@ void find_avg() {
     avg_buf[0]=cur_ang_X;
 
     
-    if ((cur_ang_X>0.5)&&(cur_ang_X<359.5)) {
-    
-      rev_en=1;
-      
-      sum_avg_buf = 0;
-      for (int i=0;i<30;i++) {
-        sum_avg_buf+=avg_buf[i];
-      }
-      avg_ang_X=sum_avg_buf/30;
-    
-      avg_cur=avg_ang_X-avg_buf[15];
-
-
-        if ( (cur_min>avg_cur)&&(avg_cur>0)) {
-          cur_min=avg_cur;
-        }
-        
-        if ( (cur_max<avg_cur)&&(avg_cur<0.1)) {
-          cur_max=avg_cur;
-        }
-        
-    
-    
-    
-    
+    float s_buf = 0.0f;
+    for (int i = 0; i < 30; i++) {
+      s_buf += avg_buf[i];
     }
-    else if ((avg_buf[0]<0.5)&&(avg_buf[29]>359.5)&&(rev_en==1) ) {
+    sum_avg_buf = s_buf;
+
+    if ((cur_ang_X > 0.5f) && (cur_ang_X < 359.5f)) {
+      rev_en = 1;
+      avg_ang_X = s_buf * (1.0f / 30.0f);
+      avg_cur = avg_ang_X - avg_buf[15];
+
+      if ((cur_min > avg_cur) && (avg_cur > 0.0f)) {
+        cur_min = avg_cur;
+      }
+      if ((cur_max < avg_cur) && (avg_cur < 0.1f)) {
+        cur_max = avg_cur;
+      }
+    }
+    else if ((avg_buf[0] < 0.5f) && (avg_buf[29] > 359.5f) && (rev_en == 1)) {
       
       rev_en=0;
       
@@ -2358,7 +2455,7 @@ void find_avg() {
     }
     
 
-    else if ((avg_buf[29]<0.5)&&(avg_buf[0]>359.5)&&(rev_en==1) ) {
+    else if ((avg_buf[29] < 0.5f) && (avg_buf[0] > 359.5f) && (rev_en == 1)) {
       
       rev_en=0;
       
@@ -2415,256 +2512,213 @@ void find_avg() {
 /**
   * @brief  САМОКАЛИБРОВКА ТАБЛИЦЫ УГЛОВ СЕКТОРОВ ang_tab[] (метод замыкания оборота).
   *
-  * ИДЕЯ. Ширину сектора j можно измерить локально и очень точно - это расстояние
-  * между его реперами A_j = s_l2 - s_l1 (переменная pix_dif, пиксели). Абсолютный
-  * масштаб "пиксели -> градусы" неизвестен, но известно УСЛОВИЕ ЗАМЫКАНИЯ: сумма
-  * всех 144 секторов равна ровно 360 градусов. Отсюда:
-  *     ang_tab[0] = 0
-  *     ang_tab[j] = ang_tab[j-1] + 360 * A_(j-1) / SUM(A_k, k=0..143)
-  * Никакого внешнего эталона угла не требуется - это классическая self-calibration
-  * круговой шкалы (принцип полной окружности / closure method).
+  * На каждом из двух встречных проходов (0x11 -> state 0x20, 0x12 -> state 0x40)
+  * накапливается по pix_dif_num_avg = 5 независимых измерений межреперного расстояния
+  * pix_dif = s_l2 - s_l1 в симметричном однопиксельном стробе [offset-26..offset-25] /
+  * [offset+25..offset+26] (51/2 = 25.5 пикс.).
   *
-  * ЗАПУСК И ХОД (два прохода; внешний командный канал удалён вместе с SPI,
- *   запуск будет переведён на RS485/ModBus, флаги те же):
- *   start_calibrate=1, encoder_state=0x10 : проход "вправо";
-  *           оператор вращает вал в одну сторону, пока не будут измерены все 144
-  *           сектора; по завершении auto_cal=0 и encoder_state=0x20;
- *   start_calibrate=2, encoder_state=0x30 : проход "влево";
-  *           по завершении таблицы усредняются
-  *               new_ang_tab[j] = (new_ang_tab1[j] + new_ang_tab2[j]) / 2,
-  *           копируются в ang_tab, пишутся в EEPROM (стр. 0, адрес 0, 576 байт +
-  *           CRC16), encoder_state=0x40;
- *   аварийная остановка: start_calibrate=0, auto_cal=0, encoder_state=0x00.
+  * Направление вращения определяется автоматически на проходе 1 (cal_pass1_dir)
+  * и проверяется как строго противоположное (-cal_pass1_dir) на проходе 2.
+  * Защёлка old_sector = cur_sector гарантирует не более одного отсчёта на сектор
+  * за один оборот вала.
+  */
+/*-----------------------------------------------------------------------------------*/
+void angtab_cal(void) {
+
+  static int16_t cal_prev_sector = -1;
+  static int8_t cal_dir = 0;
+  static int8_t cal_pass1_dir = 0;
+  uint16_t crc16;
+
+  if (start_calibrate > 0) {
+    auto_cal = start_calibrate;
+    start_calibrate = 0;
+    old_sector = -1;
+    cal_prev_sector = -1;
+    cal_dir = 0;
+
+    if (auto_cal == 1) {
+      cal_pass1_dir = 0;
+      pix_rdy_num1 = 0;
+      for (unsigned char j = 0; j < BIT_TAB_SIZE; j++) {
+        pix_rdy_tab1[j] = 0;
+        pix_dif_sum1[j] = 0.0f;
+        pix_dif_num1[j] = 0;
+        new_ang_tab1[j] = 0.0f;
+      }
+    } else if (auto_cal == 2) {
+      if (cal_pass1_dir == 0) {
+        cal_pass1_dir = 1;
+      }
+      pix_rdy_num2 = 0;
+      for (unsigned char j = 0; j < BIT_TAB_SIZE; j++) {
+        pix_rdy_tab2[j] = 0;
+        pix_dif_sum2[j] = 0.0f;
+        pix_dif_num2[j] = 0;
+        new_ang_tab2[j] = 0.0f;
+      }
+    }
+  }
+
+  if ((auto_cal == 1) || (auto_cal == 2)) {
+    if ((cal_prev_sector >= 0) && (cur_sector != cal_prev_sector)) {
+      int diff = (cur_sector - (int)cal_prev_sector + BIT_TAB_SIZE) % BIT_TAB_SIZE;
+      if ((diff >= 1) && (diff <= 8)) {
+        cal_dir = -1; /* индекс сектора растёт -> выходной угол убывает */
+      } else if ((diff >= (BIT_TAB_SIZE - 8)) && (diff < BIT_TAB_SIZE)) {
+        cal_dir = 1;  /* индекс сектора убывает -> выходной угол растёт */
+      }
+    }
+    cal_prev_sector = (int16_t)cur_sector;
+
+    if ((old_sector >= 0) && (cur_sector != old_sector)) {
+      old_sector = -1;
+    }
+  }
+
+  const uint8_t in_strobe =
+      (((s_l1 >= (offset - 26)) && (s_l1 <= (offset - 25))) ||
+       ((s_l2 >= (offset + 25)) && (s_l2 <= (offset + 26)))) ? 1U : 0U;
+
+  if (auto_cal == 1) {
+    if ((cal_dir != 0) && (cal_pass1_dir == 0)) {
+      cal_pass1_dir = cal_dir;
+    }
+
+    if ((cal_dir != 0) && (cal_dir == cal_pass1_dir) &&
+        (cur_sector != old_sector) && in_strobe) {
+      old_sector = cur_sector;
+      cal_sector = cur_sector;
+
+      if (pix_rdy_tab1[cal_sector] == 0) {
+        pix_dif_sum1[cal_sector] += pix_dif;
+        pix_dif_num1[cal_sector]++;
+
+        if (pix_dif_num1[cal_sector] >= pix_dif_num_avg) {
+          pix_dif_tab1[cal_sector] = pix_dif_sum1[cal_sector] / (float)pix_dif_num1[cal_sector];
+          pix_rdy_tab1[cal_sector] = 1;
+          pix_rdy_num1++;
+
+          if (pix_rdy_num1 >= BIT_TAB_SIZE) {
+            float tmp_sum = 0.0f;
+            for (unsigned char j = 0; j < BIT_TAB_SIZE; j++) {
+              tmp_sum += pix_dif_tab1[j];
+            }
+            sum_Ai1 = tmp_sum;
+            new_ang_tab1[0] = 0.0f;
+            for (unsigned char j = 1; j < BIT_TAB_SIZE; j++) {
+              new_ang_tab1[j] = new_ang_tab1[j - 1] + (pix_dif_tab1[j - 1] / sum_Ai1) * 360.0f;
+            }
+            auto_cal = 0;
+            encoder_state = 0x20;
+          }
+        }
+      }
+    }
+  } else if (auto_cal == 2) {
+    if ((cal_dir != 0) && (cal_dir == -cal_pass1_dir) &&
+        (cur_sector != old_sector) && in_strobe) {
+      old_sector = cur_sector;
+      cal_sector = cur_sector;
+
+      if (pix_rdy_tab2[cal_sector] == 0) {
+        pix_dif_sum2[cal_sector] += pix_dif;
+        pix_dif_num2[cal_sector]++;
+
+        if (pix_dif_num2[cal_sector] >= pix_dif_num_avg) {
+          pix_dif_tab2[cal_sector] = pix_dif_sum2[cal_sector] / (float)pix_dif_num2[cal_sector];
+          pix_rdy_tab2[cal_sector] = 1;
+          pix_rdy_num2++;
+
+          if (pix_rdy_num2 >= BIT_TAB_SIZE) {
+            float tmp_sum = 0.0f;
+            for (unsigned char j = 0; j < BIT_TAB_SIZE; j++) {
+              tmp_sum += pix_dif_tab2[j];
+            }
+            sum_Ai2 = tmp_sum;
+            new_ang_tab2[0] = 0.0f;
+            for (unsigned char j = 1; j < BIT_TAB_SIZE; j++) {
+              new_ang_tab2[j] = new_ang_tab2[j - 1] + (pix_dif_tab2[j - 1] / sum_Ai2) * 360.0f;
+            }
+
+            for (unsigned char j = 0; j < BIT_TAB_SIZE; j++) {
+              new_ang_tab[j] = (new_ang_tab1[j] + new_ang_tab2[j]) * 0.5f;
+            }
+
+            memcpy(ang_tab, new_ang_tab, BIT_TAB_SIZE * 4);
+            memcpy(&eeprom_buf[eeprom_ang_tab], &ang_tab, BIT_TAB_SIZE * 4);
+            crc16 = 0xFFFFU;
+            for (int i = eeprom_ang_tab; i < eeprom_ang_tab + BIT_TAB_SIZE * 4; i++) {
+              crc16 = crc_16_step(eeprom_buf[i], crc16);
+            }
+            eeprom_buf[eeprom_ang_tab_crc + 0] = (uint8_t)(crc16 & 0xFFU);
+            eeprom_buf[eeprom_ang_tab_crc + 1] = (uint8_t)(crc16 >> 8);
+            i2c3_tx_wp = 0;
+            LL_GPIO_ResetOutputPin(GPIOA, LL_GPIO_PIN_9);
+            HAL_I2C_Mem_Write_IT(&I2c3Handle, EEPROM_DEVICE_PAGE0, eeprom_ang_tab & 0xFF,
+                                 I2C_MEMADD_SIZE_8BIT, &eeprom_buf[eeprom_ang_tab], BIT_TAB_SIZE * 4 + 2);
+
+            encoder_state = 0x40;
+            auto_cal = 0;
+          }
+        }
+      }
+    }
+  }
+}
+
+/**
+  * @brief  Образ offset в EEPROM: 4 байта (стр. 6, адрес 1536), за ними CRC16.
   *
-  * УСЛОВИЕ ВЗЯТИЯ ОТСЧЁТА (ключевая строка if ниже):
-  *     (cur_sector != old_sector) И ( s_l1 в [offset-25, offset-24]
-  *                                 ИЛИ s_l2 в [offset+24, offset+25] )
-  * То есть отсчёт берётся не в произвольный момент, а когда сектор стоит
-  * СИММЕТРИЧНО относительно точки съёма (половина сектора = 51/2 = 25.5 пикс).
-  * Это убирает зависимость измеренной ширины от положения сектора в поле зрения
-  * (дисторсия оптики, расфокусировка по краям линейки). Защёлка old_sector
-  * (= rsector в проходе 1, = lsector в проходе 2) задаёт НАПРАВЛЕНИЕ обхода и
-  * не даёт многократно засчитать один и тот же сектор.
+  * Байт 0 - offset (uint8_t, номер пикселя), байты 1..3 - нули. Размер блока
+  * оставлен прежним (4 + 2 байта), карта EEPROM не меняется.
   *
-  * НАКОПЛЕНИЕ. На каждый сектор набирается pix_dif_num_avg = 5 измерений, они
-  * усредняются в pix_dif_tab[j], сектор помечается готовым (pix_rdy_tab[j]=1),
-  * счётчик готовых pix_rdy_num растёт от 0 до BIT_TAB_SIZE=144.
-  * КОНТРОЛЬ ХОДА калибровки: читать pix_rdy_num1 / pix_rdy_num2 (отладчик/SWD)
-  * и encoder_state. Пока pix_rdy_num < 144 - продолжать вращение.
-  *
-  * ВАЖНО: pix_dif берётся из глобальной переменной, вычисленной в calc_ang(),
-  * и НЕ зависит от старого содержимого ang_tab - калибровка не "тянет" за собой
-  * предыдущую ошибку и может запускаться с любой начальной таблицей.
-  *
-  * @param  none
+  * @param  value точка съёма OFFSET_PIX_MIN..OFFSET_PIX_MAX
+  * @param  image буфер образа, 4 байта
   * @retval none
   */
 /*-----------------------------------------------------------------------------------*/
-void angtab_cal(){
+void offset_eeprom_pack(uint8_t value, uint8_t *image) {
 
-  uint16_t crc16;
+  image[0] = value;
+  image[1] = 0U;
+  image[2] = 0U;
+  image[3] = 0U;
+}
 
-  if (start_calibrate>0) {
-    auto_cal=start_calibrate;
-    start_calibrate=0;
+/**
+  * @brief  Разбор 4-байтного образа offset из EEPROM (CRC16 проверяет init_vars()).
+  *
+  * Принимаются оба формата, встречающиеся в уже откалиброванных головках:
+  *   - байт 0 = offset (uint8_t). Байты 1..3 не анализируются: промежуточная
+  *     версия прошивки записывала в них содержимое соседних переменных ОЗУ;
+  *   - все 4 байта = float с целым значением (исходный формат). У таких чисел
+  *     младший байт равен 0, поэтому с первым форматом они не пересекаются.
+  *
+  * @param  image буфер образа, 4 байта
+  * @param  value куда записать принятое значение (при отказе не изменяется)
+  * @retval 1 - значение принято, 0 - образ отвергнут (остаётся offset по умолчанию)
+  */
+/*-----------------------------------------------------------------------------------*/
+uint8_t offset_eeprom_unpack(const uint8_t *image, uint8_t *value) {
 
-    //
-    if (auto_cal==1) {
-      for (unsigned char j=0;j<BIT_TAB_SIZE;j++) {
-        pix_rdy_tab1[j]=0;
-        pix_dif_sum1[j]=0;
-        pix_dif_num1[j]=0;
-      }
-      pix_rdy_num1=0;
-      for (unsigned char j=0;j<BIT_TAB_SIZE;j++) {
-        new_ang_tab1[j]=0;
-      }
+  float legacy;
+
+  if ((image[0] >= OFFSET_PIX_MIN) && (image[0] <= OFFSET_PIX_MAX)) {
+    *value = image[0];
+    return 1U;
+  }
+
+  memcpy(&legacy, image, sizeof(legacy));
+  if ((legacy >= (float)OFFSET_PIX_MIN) && (legacy <= (float)OFFSET_PIX_MAX)) {
+    const uint8_t pixel = (uint8_t)legacy;
+    if ((float)pixel == legacy) {
+      *value = pixel;
+      return 1U;
     }
-    else if (auto_cal==2) {
-
-      for (unsigned char j=0;j<BIT_TAB_SIZE;j++) {
-        pix_rdy_tab2[j]=0;
-        pix_dif_sum2[j]=0;
-        pix_dif_num2[j]=0;
-      }
-      pix_rdy_num2=0;
-
-
-      for (unsigned char j=0;j<BIT_TAB_SIZE;j++) {
-        new_ang_tab2[j]=0;
-      }
-    }
-    
-    
-  }    
-
-  
-  if (auto_cal==1) {
-
-    /* Триггер отсчёта: сектор сменился И один из его реперов стоит ровно в
-       полусекторе (51/2 = 25.5 пикс) от точки съёма offset - то есть сектор
-       расположен симметрично в поле зрения. Всегда одинаковая геометрия
-       измерения => систематика оптики не попадает в результат.               */
-    if (  (cur_sector!=old_sector)&& ( ((s_l1>=(offset-25) )&&(s_l1<=(offset-24)))||(((s_l2>=(offset+24))&&(s_l2<=(offset+25)))) )  ) {
-
-      old_sector=rsector;                                                       //защёлка направления обхода (проход 1)
-      cal_sector=cur_sector;
-
-
-        if ( (pix_dif_num1[cal_sector]>=pix_dif_num_avg) ) {
-
-          if ( pix_rdy_tab1[cal_sector]==0 ) {
-
-            pix_dif_tab1[cal_sector]=pix_dif_sum1[cal_sector]/pix_dif_num1[cal_sector];
-            pix_rdy_tab1[cal_sector]=1;
-            pix_rdy_num1++;
-            
-            if(pix_rdy_num1==BIT_TAB_SIZE) {
-
-              float tmp_sum=0;
-              for (unsigned char j=0;j<BIT_TAB_SIZE;j++) {
-                tmp_sum+=pix_dif_tab1[j];
-              }
-              /* ЗАМЫКАНИЕ ОБОРОТА: сумма всех измеренных ширин секторов
-                 приравнивается к 360 град, и углы границ получаются как
-                 нарастающий итог нормированных ширин. Внешний эталон не нужен. */
-              sum_Ai1=tmp_sum;
-              new_ang_tab1[0]=0;
-              for (unsigned char j=1;j<BIT_TAB_SIZE;j++) {
-                new_ang_tab1[j]=new_ang_tab1[j-1]+pix_dif_tab1[j-1]/sum_Ai1*360;
-
-              }
-              auto_cal=0;                                                       //проход 1 завершён
-                
-              encoder_state=0x20;                                               //статус "ждём команду 0x12 (проход 2)"
-              
-            }
-            
-          }
-          
-        }
-        else {
-
-          if ( pix_rdy_tab1[cal_sector]==0 ) {
-
-
-            pix_dif_sum1[cal_sector]+=pix_dif;
-            pix_dif_num1[cal_sector]++;
-
-          }
-
-
-        }
-        
-          
-        
-          
-    }
-    
-
-  }      
-    
-
-
-
-  else if (auto_cal==2) {
-
-    if (  (cur_sector!=old_sector)&& ( ((s_l1>=(offset-25) )&&(s_l1<=(offset-24)))||(((s_l2>=(offset+24))&&(s_l2<=(offset+25)))) )  ) {
-
-      old_sector=lsector;  
-      cal_sector=cur_sector;
-
-        if ( (pix_dif_num2[cal_sector]>=pix_dif_num_avg) ) {
-
-          if ( pix_rdy_tab2[cal_sector]==0 ) {
-
-            pix_dif_tab2[cal_sector]=pix_dif_sum2[cal_sector]/pix_dif_num2[cal_sector];
-            pix_rdy_tab2[cal_sector]=1;
-            pix_rdy_num2++;
-            
-            if(pix_rdy_num2==BIT_TAB_SIZE) {
-
-              float tmp_sum=0;
-              for (unsigned char j=0;j<BIT_TAB_SIZE;j++) {
-                tmp_sum+=pix_dif_tab2[j];
-              }
-              sum_Ai2=tmp_sum;
-              new_ang_tab2[0]=0;
-              for (unsigned char j=1;j<BIT_TAB_SIZE;j++) {
-                new_ang_tab2[j]=new_ang_tab2[j-1]+pix_dif_tab2[j-1]/sum_Ai2*360;
-              }
-                
-              /* Усреднение двух проходов (вращение в разные стороны) снимает
-                 направленно-зависимую составляющую ошибки: люфт, гистерезис
-                 механики и динамическое запаздывание обработки.              */
-              for (unsigned char j=0;j<BIT_TAB_SIZE;j++) {
-                new_ang_tab[j]=(new_ang_tab1[j]+new_ang_tab2[j])/2;
-              }
-
-              memcpy(ang_tab,new_ang_tab,BIT_TAB_SIZE*4);                       //use found ang_tab
-
-              memcpy(&eeprom_buf[eeprom_ang_tab],&ang_tab,BIT_TAB_SIZE*4);      //copy ang_tab to write buffer
-              crc16=0xFFFF;                                                     //CRC16 calc
-              for (int i=eeprom_ang_tab;i<eeprom_ang_tab+BIT_TAB_SIZE*4;i++) {
-                crc16 = crc_16_step (eeprom_buf[i],crc16);
-              }
-              eeprom_buf[eeprom_ang_tab_crc+0]=crc16&0xff;
-              eeprom_buf[eeprom_ang_tab_crc+1]=crc16>>8;
-              i2c3_tx_wp=0;                                                     //tx_wp flag reset
-              LL_GPIO_ResetOutputPin(GPIOA, LL_GPIO_PIN_9);                     //WP disable
-              HAL_I2C_Mem_Write_IT(&I2c3Handle, EEPROM_DEVICE_PAGE0, eeprom_ang_tab&0xFF, I2C_MEMADD_SIZE_8BIT, &eeprom_buf[eeprom_ang_tab], BIT_TAB_SIZE*4+2); //write ang_tab to FLASH
-
-              encoder_state=0x40;                                               //set "ang_tab calibration ready" status
-
-              auto_cal=0;                                                       //reset ang_tab calibration flag
-                
-              
-            }
-            
-          }
-          
-        }
-        else {
-
-          if ( pix_rdy_tab2[cal_sector]==0 ) {
-
-            pix_dif_sum2[cal_sector]+=pix_dif;
-            pix_dif_num2[cal_sector]++;
-
-          }
-
-
-        }
-        
-          
-    }
-    
-
-  }      
-    
-
-
-
-
-
-
-  
-
-
-}  
-  
-  
-
-
-
-
-
-
-
-
-
-
-
+  }
+  return 0U;
+}
 
 /**
   * @brief  САМОКАЛИБРОВКА offset - поиск точки съёма угла на линейке.
@@ -2672,8 +2726,8 @@ void angtab_cal(){
   * Задача одномерной минимизации: найти целое offset, при котором размах
   * остаточной ошибки min_max (см. find_avg) минимален.
   *
-  * Реализована конечным автоматом по offset_phase; на каждую пробу тратится
-  * offset_avg_num (=3) полных оборота вала:
+  * Реализована конечным автоматом по offset_phase; на каждую пробу нужно
+  * offset_avg_num + 1 = 4 прохода через 0/360 (около 4 оборотов вала):
   *   0   - применить offset = offset_cur;
   *   1   - дождаться avg_minmax_num > 3, записать min_max в offset_minmax[],
   *         сдвинуться к следующему значению до offset_end; затем найти минимум
@@ -2683,702 +2737,267 @@ void angtab_cal(){
   *         если на ПРАВОМ (>64) - вправо (фазы 4/5) до offset_end+offset_snum = 72;
   *         если ровно 64 - сразу на фазу 100;
   *   2/3, 4/5 - те же "применить и измерить" при расширении окна;
-  *   100 - offset = offset_found, запись 4 байт + CRC16 в EEPROM (стр. 6, адрес
-  *         1536), encoder_state = 0x60, start_offset_cal = 0, переход на 101;
+  *   100 - offset = offset_found, запись образа offset_eeprom_pack() (4 байта)
+  *         + CRC16 в EEPROM (стр. 6, адрес 1536), encoder_state = 0x60,
+  *         start_offset_cal = 0, переход на 101;
   *   101 - калибровка завершена, ничего не делать.
   *
   * Запуск - установка флагов (обнуляются offset_phase, avg_minmax_num,
   * массив offset_minmax[] = 1.0f, encoder_state = 0x50; команда 0x13
   * через encoder_calibration_command(), без SPI).
-  * Время работы: примерно (число проб) * 3 оборота, то есть вал надо вращать
+  * Время работы: примерно (число проб) * 4 оборота, то есть вал надо вращать
   * равномерно всё это время.
   *
   * @param  none
   * @retval none
   */
 /*-----------------------------------------------------------------------------------*/
-void offset_cal() {    
+void offset_cal(void) {
 
   uint16_t crc16;
-    
-  if (start_offset_cal>0) {
-      
-   switch (offset_phase)  {
-    
-    case 0: 
-      
-      offset=offset_cur;
-    
-      offset_phase=1;
-    
+  const int left_limit = (offset_start - offset_snum > OFFSET_PIX_MIN) ? (offset_start - offset_snum) : OFFSET_PIX_MIN;
+  const int right_limit = (offset_end + offset_snum < OFFSET_PIX_MAX) ? (offset_end + offset_snum) : OFFSET_PIX_MAX;
+
+  if (start_offset_cal > 0) {
+
+    switch (offset_phase) {
+
+    case 0:
+      offset = (uint8_t)offset_cur;
+      offset_phase = 1;
       break;
-    
-      
-    case 1: 
-      
-      if (avg_minmax_num>offset_avg_num) {
 
-
-        if ((offset_cur>=offset_start)&&(offset_cur<=offset_end)){
-          
-          offset_min[offset_cur]=avg_min;
-          offset_max[offset_cur]=avg_max;
-          offset_minmax[offset_cur]=min_max;
-        
+    case 1:
+      if (avg_minmax_num > offset_avg_num) {
+        if ((offset_cur >= offset_start) && (offset_cur <= offset_end)) {
+          offset_min[offset_cur] = avg_min;
+          offset_max[offset_cur] = avg_max;
+          offset_minmax[offset_cur] = min_max;
         }
-        
-        avg_minmax_num=0;
+        avg_minmax_num = 0;
 
-        
-        
-        if (offset_cur<offset_end) {
-          
+        if (offset_cur < offset_end) {
           offset_cur++;
-          offset_phase=0;
-          
-        }
-        else {
-         
-
-          offset_tmp=1;
-          offset_found=offset_start;
-          for (int i=offset_start;i<=offset_end;i++) {
-            if (offset_minmax[i]<offset_tmp) {
-              offset_found=i;
-              offset_tmp=offset_minmax[i];
+          offset_phase = 0;
+        } else {
+          offset_tmp = 1.0f;
+          offset_found = offset_start;
+          for (int i = offset_start; i <= offset_end; i++) {
+            if (offset_minmax[i] < offset_tmp) {
+              offset_found = i;
+              offset_tmp = offset_minmax[i];
             }
-            
-          }
-          
-
-
-          if (offset_found<64) {
-
-            offset_cur=offset_found;
-            offset_cur--;
-            offset_phase=2;
-
           }
 
-          else if(offset_found>64) {
-
-            offset_cur=offset_found;
-            offset_cur++;
-            offset_phase=4;
-
+          /* Если минимум попал на левый или правый край базового окна
+             [offset_start, offset_end], расширяем поиск на offset_snum шагов
+             наружу от соответствующей границы без повторного прогона уже
+             измеренных точек. */
+          if ((offset_found <= offset_start) && (offset_start > left_limit)) {
+            offset_cur = offset_start - 1;
+            offset_phase = 2;
+          } else if ((offset_found >= offset_end) && (offset_end < right_limit)) {
+            offset_cur = offset_end + 1;
+            offset_phase = 4;
+          } else {
+            offset_phase = 100;
           }
-
-          else {
-
-            offset_phase=100;
-
-
-          }
-
-          
         }
-        
-        
       }
-      
       break;
 
-      
-
-
-    case 2: 
-      
-      offset=offset_cur;
-    
-      offset_phase=3;
-    
+    case 2:
+      offset = (uint8_t)offset_cur;
+      offset_phase = 3;
       break;
-
 
     case 3:
+      if (avg_minmax_num > offset_avg_num) {
+        offset_min[offset_cur] = avg_min;
+        offset_max[offset_cur] = avg_max;
+        offset_minmax[offset_cur] = min_max;
+        avg_minmax_num = 0;
 
-     
-      if (avg_minmax_num>offset_avg_num) {
-       
-        offset_min[offset_cur]=avg_min;
-        offset_max[offset_cur]=avg_max;
-        offset_minmax[offset_cur]=min_max;
-        
-        avg_minmax_num=0;
-        
-        if (offset_cur>offset_start-offset_snum) {
-          
+        if (offset_cur > left_limit) {
           offset_cur--;
-          offset_phase=2;
-          
-        }
-        else {
-
-          offset_tmp=1;
-          offset_found=offset_start-offset_snum;
-          for (int i=offset_start-offset_snum;i<=offset_end;i++) {
-            if (offset_minmax[i]<offset_tmp) {
-              offset_found=i;
-              offset_tmp=offset_minmax[i];
+          offset_phase = 2;
+        } else {
+          offset_tmp = 1.0f;
+          offset_found = left_limit;
+          for (int i = left_limit; i <= offset_end; i++) {
+            if (offset_minmax[i] < offset_tmp) {
+              offset_found = i;
+              offset_tmp = offset_minmax[i];
             }
-            
           }
-
-          offset_phase=100;
-
-          
+          offset_phase = 100;
         }
-        
-        
       }
-      
       break;
 
-
-
-    case 4: 
-      
-      offset=offset_cur;
-    
-      offset_phase=5;
-    
+    case 4:
+      offset = (uint8_t)offset_cur;
+      offset_phase = 5;
       break;
-
 
     case 5:
+      if (avg_minmax_num > offset_avg_num) {
+        offset_min[offset_cur] = avg_min;
+        offset_max[offset_cur] = avg_max;
+        offset_minmax[offset_cur] = min_max;
+        avg_minmax_num = 0;
 
-      if (avg_minmax_num>offset_avg_num) {
-       
-        offset_min[offset_cur]=avg_min;
-        offset_max[offset_cur]=avg_max;
-        offset_minmax[offset_cur]=min_max;
-        
-        avg_minmax_num=0;
-        
-        if (offset_cur<offset_end+offset_snum) {
-          
+        if (offset_cur < right_limit) {
           offset_cur++;
-          offset_phase=4;
-          
-        }
-        else {
-
-          offset_tmp=1;
-          offset_found=offset_start;
-          for (int i=offset_start;i<=offset_end+offset_snum;i++) {
-            if (offset_minmax[i]<offset_tmp) {
-              offset_found=i;
-              offset_tmp=offset_minmax[i];
+          offset_phase = 4;
+        } else {
+          offset_tmp = 1.0f;
+          offset_found = offset_start;
+          for (int i = offset_start; i <= right_limit; i++) {
+            if (offset_minmax[i] < offset_tmp) {
+              offset_found = i;
+              offset_tmp = offset_minmax[i];
             }
-            
           }
-
-          offset_phase=100;
-
-          
+          offset_phase = 100;
         }
-        
-        
       }
-      
       break;
 
+    case 100:
+      offset = (uint8_t)offset_found;                                           // use found offset
 
-   
+      offset_eeprom_pack(offset, &eeprom_buf[eeprom_offset]);                   // offset + 3 zero bytes to write buffer
+      crc16 = 0xFFFFU;                                                          // CRC16 calc
+      for (int i = eeprom_offset; i < eeprom_offset + 4; i++) {
+        crc16 = crc_16_step(eeprom_buf[i], crc16);
+      }
+      eeprom_buf[eeprom_offset_crc + 0] = (uint8_t)(crc16 & 0xFFU);
+      eeprom_buf[eeprom_offset_crc + 1] = (uint8_t)(crc16 >> 8);
+      i2c3_tx_wp = 0;                                                           // tx_wp flag reset
+      LL_GPIO_ResetOutputPin(GPIOA, LL_GPIO_PIN_9);                             // WP disable
+      HAL_I2C_Mem_Write_IT(&I2c3Handle, EEPROM_DEVICE_PAGE6, eeprom_offset & 0xFF, I2C_MEMADD_SIZE_8BIT, &eeprom_buf[eeprom_offset], 6);
 
+      encoder_state = 0x60;                                                     // set "offset calibration ready" status
+      offset_phase = 101;
+      start_offset_cal = 0;                                                     // reset offset calibration flag
+      break;
 
-
-    case 100: 
-        offset=offset_found;                                                    //use found offset
-
-        memcpy(&eeprom_buf[eeprom_offset],&offset,4);                           //copy offset to write buffer
-        crc16=0xFFFF;                                                           //CRC16 calc
-        for (int i=eeprom_offset;i<eeprom_offset+4;i++) {
-          crc16 = crc_16_step (eeprom_buf[i],crc16);
-        }
-        eeprom_buf[eeprom_offset_crc+0]=crc16&0xff;
-        eeprom_buf[eeprom_offset_crc+1]=crc16>>8;
-        i2c3_tx_wp=0;                                                           //tx_wp flag reset
-        LL_GPIO_ResetOutputPin(GPIOA, LL_GPIO_PIN_9);                           //WP disable
-        HAL_I2C_Mem_Write_IT(&I2c3Handle, EEPROM_DEVICE_PAGE6, eeprom_offset&0xFF, I2C_MEMADD_SIZE_8BIT, &eeprom_buf[eeprom_offset], 6); //write offset to FLASH
-
-        encoder_state=0x60;                                                     //set "offset calibration ready" status
-        offset_phase=101;
-
-        start_offset_cal=0;                                                     //reset offset calibration flag
-
-        break;
-
-
-    case 101: 
-        break;
-   
-    
-
-
-
-    
-
-     default:
-        break;
+    case 101:
+    default:
+      break;
+    }
   }
-    
-    
-    
-}  
-    
-    
-}    
-    
-    
-
-
-
-
+}
 
 /**
-  * @brief  САМОКАЛИБРОВКА buf_k[] - выравнивание чувствительности пикселей.
+  * @brief  САМОКАЛИБРОВКА buf_k[] - прямое однопроходное выравнивание чувствительности.
   *
-  * ЗАЧЕМ. Разброс чувствительности пикселей линейки (PRNU), виньетирование
-  * оптики и загрязнения делают профиль одного и того же репера разным в разных
-  * местах линейки, а BR4 чувствителен к асимметрии профиля - появляется
-  * периодическая ошибка угла. buf_k[i] выравнивает отклик пикселей.
+  * Так как масштабирование buf_x2[i] = buf_x1[i] * buf_k[i] строго линейно по buf_k[i],
+  * для выравнивания амплитудного отклика фотодиодов достаточно одного цикла накопления
+  * огибающей максимумов buf_x3[i] при единичных коэффициентах buf_k[] = 1.0f без
+  * итеративных подгонок по порогу pix_min_max < 100 и искусственного перебора множителей.
   *
-  * Фазы (anglek_phase), запуск установкой флагов (ранее - команда SPI 0x14,
- * encoder_state = 0x70; команда 0x14 через encoder_calibration_command()):
-  *   0   - сбросить buf_k[15..119] = 1, начать накопление. Параллельно
-  *         copy_data() заполняет buf_x3[i] пиковой яркостью пикселя i
-  *         (пиковый детектор работает, пока anglek_phase < 4);
-  *   1   - после 3 оборотов (все пиксели успели "увидеть" репер) выровнять
-  *         отклик: buf_k[i] = pix_max / buf_x3[i]. Заодно найти 4 самых
-  *         "слабых" пикселя pix_min1..4_num в зоне 30..110;
-  *   2   - итеративное уточнение: повторять buf_k[i] *= pix_max/buf_x3[i],
-  *         пока размах pix_min_max = pix_max - pix_min не станет < 100 отсчётов;
-  *   3/4, 5/6, 7/8 - для трёх самых слабых пикселей (pix_min1..3_num) прямым
-  *         перебором трёх значений усиления (шаг *1.04) выбирается то, при
-  *         котором min_max (размах ошибки угла за оборот) минимален;
-  *   100 - запись buf_k (128 float = 512 байт) + CRC16 в EEPROM (стр. 3,
-  *         адрес 768), encoder_state = 0x80, backlight_width_en = 1
-  *         (АРУ подсветки снова разрешена), start_angk_cal = 0;
+  * Фазы (anglek_phase), запуск через encoder_calibration_command(0x14), state = 0x70:
+  *   0   - сбросить buf_k[0..127] = 1.0f и buf_x3[0..127] = 0.0f, запустить накопление
+  *         максимумов в copy_data();
+  *   1   - после (offset_avg_num + 1) полных оборотов вычислить прямые коэффициенты
+  *         buf_k[i] = clamp(pix_max / buf_x3[i], ANGK_GAIN_MIN, ANGK_GAIN_MAX) на всём
+  *         рабочем диапазоне [ANGK_CAL_PIX_MIN..ANGK_CAL_PIX_MAX] = [6..126] (неиспользуемые
+  *         края 0..5 и 127 остаются равными 1.0f) и сразу перейти к сохранению (фаза 100);
+  *   100 - записать buf_k (512 байт) + CRC16 в EEPROM (стр. 3, адрес 768),
+  *         выставить encoder_state = 0x80, backlight_width_en = 1, start_angk_cal = 0;
   *   101 - завершено.
-  *
-  * Команда 0x14 перед стартом обнуляет buf_x3[] и ЗАПРЕЩАЕТ АРУ подсветки
-  * (backlight_width_en = 0) - иначе пиковый детектор мерил бы меняющуюся яркость.
-  *
-  * @param  none
-  * @retval none
   */
 /*-----------------------------------------------------------------------------------*/
-void angk_cal() {    
+void angk_cal(void) {
 
   uint16_t crc16;
-    
-  if (start_angk_cal>0) {
-      
-   switch (anglek_phase)  {
 
+  if (start_angk_cal > 0) {
 
-    case 0: 
+    switch (anglek_phase) {
 
-      for (int i=15;i<120;i++) {
-        buf_k[i]=1;
+    case 0:
+      for (int i = 0; i < 128; i++) {
+        buf_k[i] = 1.0f;
+        buf_x3[i] = 0.0f;
       }
-      avg_minmax_num=0;
-      anglek_phase=1;
-    
+      avg_minmax_num = 0;
+      anglek_phase = 1;
       break;
 
-
-
-    case 1: 
-      
-      if (avg_minmax_num>offset_avg_num) {
-
-        pix_max=0;
-        pix_min=4095;
-        for (int i=16;i<120;i++) {
-          if (buf_x3[i]>pix_max) {
-            pix_max=buf_x3[i];
-          }
-          if (buf_x3[i]<pix_min) {
-            pix_min=buf_x3[i];
+    case 1:
+      if (avg_minmax_num > offset_avg_num) {
+        pix_max = 0.0f;
+        pix_min = 4095.0f;
+        for (int i = ANGK_CAL_PIX_MIN; i <= ANGK_CAL_PIX_MAX; i++) {
+          if (buf_x3[i] >= ANGK_MIN_VALID_PEAK) {
+            if (buf_x3[i] > pix_max) pix_max = buf_x3[i];
+            if (buf_x3[i] < pix_min) pix_min = buf_x3[i];
           }
         }
-        pix_min_max=pix_max-pix_min;
-
-
-        for (int i=16;i<120;i++) {
-          buf_k[i]=pix_max/buf_x3[i];
+        if (pix_max < ANGK_MIN_VALID_PEAK) {
+          pix_min = pix_max;
         }
+        pix_min_max = pix_max - pix_min;
 
-
-
-
-        pix_min1_val=4096;
-        for (int i=30;i<110;i++) {
-          if (buf_x3[i]<pix_min1_val) {
-            pix_min1_val=buf_x3[i];
-            pix_min1_num=i;
+        for (int i = ANGK_CAL_PIX_MIN; i <= ANGK_CAL_PIX_MAX; i++) {
+          if ((pix_max >= ANGK_MIN_VALID_PEAK) && (buf_x3[i] >= ANGK_MIN_VALID_PEAK)) {
+            float gain = pix_max / buf_x3[i];
+            if (gain < ANGK_GAIN_MIN) gain = ANGK_GAIN_MIN;
+            if (gain > ANGK_GAIN_MAX) gain = ANGK_GAIN_MAX;
+            buf_k[i] = gain;
+          } else {
+            buf_k[i] = 1.0f;
           }
         }
 
-        pix_min2_val=4096;
-        for (int i=30;i<110;i++) {
-          if ( (buf_x3[i]<pix_min2_val) && (i!=pix_min1_num) ) {
-            pix_min2_val=buf_x3[i];
-            pix_min2_num=i;
-          }
-        }
-
-        pix_min3_val=4096;
-        for (int i=30;i<110;i++) {
-          if ( (buf_x3[i]<pix_min3_val) && (i!=pix_min1_num) && (i!=pix_min2_num) ) {
-            pix_min3_val=buf_x3[i];
-            pix_min3_num=i;
-          }
-        }
-
-        pix_min4_val=4096;
-        for (int i=30;i<110;i++) {
-          if ( (buf_x3[i]<pix_min4_val) && (i!=pix_min1_num) && (i!=pix_min2_num) && (i!=pix_min3_num) ) {
-            pix_min4_val=buf_x3[i];
-            pix_min4_num=i;
-          }
-        }
-
-
-
-        avg_minmax_num=0;
-        anglek_phase=2;
-           
-    
+        avg_minmax_num = 0;
+        anglek_phase = 100;
       }
-      
       break;
 
-
-
-
-    case 2: 
-
-      if (avg_minmax_num>offset_avg_num) {
-
-
-        pix_max=0;
-        pix_min=4095;
-        for (int i=16;i<120;i++) {
-          if (buf_x3[i]>pix_max) {
-            pix_max=buf_x3[i];
-          }
-          if (buf_x3[i]<pix_min) {
-            pix_min=buf_x3[i];
-          }
-        }
-        pix_min_max=pix_max-pix_min;
-
-
-        if (pix_min_max<100) {
-          anglek_phase=3;
-        }
-        else {
-
-          for (int i=16;i<120;i++) {
-            buf_k[i]=buf_k[i]*(pix_max/buf_x3[i]);
-          }
-
-          avg_minmax_num=0;
-          anglek_phase=2;
-        }
-
-
+    case 100:
+      memcpy(&eeprom_buf[eeprom_buf_k], &buf_k, 512);
+      crc16 = 0xFFFFU;
+      for (int i = eeprom_buf_k; i < eeprom_buf_k + 512; i++) {
+        crc16 = crc_16_step(eeprom_buf[i], crc16);
       }
+      eeprom_buf[eeprom_buf_k_crc + 0] = (uint8_t)(crc16 & 0xFFU);
+      eeprom_buf[eeprom_buf_k_crc + 1] = (uint8_t)(crc16 >> 8);
+      i2c3_tx_wp = 0;
+      LL_GPIO_ResetOutputPin(GPIOA, LL_GPIO_PIN_9);
+      HAL_I2C_Mem_Write_IT(&I2c3Handle, EEPROM_DEVICE_PAGE3, eeprom_buf_k & 0xFF,
+                           I2C_MEMADD_SIZE_8BIT, &eeprom_buf[eeprom_buf_k], 514);
 
-      
-
+      encoder_state = 0x80;
+      backlight_width_en = 1;
+      anglek_phase = 101;
+      start_angk_cal = 0;
       break;
 
-
-
-    case 3: 
-      
-      avg_minmax_num=0;
-      for (int i=anglek_start;i<=anglek_end;i++) {
-        anglek_minmax[i]=1;
-      }
-      anglek_cur=anglek_start;
-
-      buf_k_num=pix_min1_num;
-
-      anglek_data[anglek_start]=buf_k[buf_k_num];
-      for (int i=anglek_start+1;i<anglek_end+1;i++) {
-        anglek_data[i]=anglek_data[i-1]*1.04;
-      }
-
-      buf_k[buf_k_num]=anglek_data[anglek_cur];
-
-      anglek_phase++;
-
+    case 101:
+    default:
       break;
-   
-
-
-    case 4: 
-      
-      if (avg_minmax_num>offset_avg_num) {
-        
-
-        if ((anglek_cur>=anglek_start)&&(anglek_cur<=anglek_end)){
-          
-          anglek_minmax[anglek_cur]=min_max;
-          
-        }
-      
-        avg_minmax_num=0;
-
-        if (anglek_cur<anglek_end) {
-          
-          anglek_cur++;
-
-          buf_k[buf_k_num]=anglek_data[anglek_cur];
-
-          
-        }
-        else {
-
-          anglek_tmp=1;
-          anglek_found=anglek_start;
-          for (int i=anglek_start;i<=anglek_end;i++) {
-            if (anglek_minmax[i]<anglek_tmp) {
-              anglek_found=i;
-              anglek_tmp=anglek_minmax[i];
-            }
-            
-          }
-     
-          buf_k[buf_k_num]=anglek_data[anglek_found];                             //use found angle_k
-      
-          anglek_phase++;
-          
-        }
-
-
-      }
-      
-      break;
-
-
-
-
-
-
-    case 5: 
-      
-      avg_minmax_num=0;
-      for (int i=anglek_start;i<=anglek_end;i++) {
-        anglek_minmax[i]=1;
-      }
-      anglek_cur=anglek_start;
-
-      buf_k_num=pix_min2_num;
-
-      anglek_data[anglek_start]=buf_k[buf_k_num];
-      for (int i=anglek_start+1;i<anglek_end+1;i++) {
-        anglek_data[i]=anglek_data[i-1]*1.04;
-      }
-
-      buf_k[buf_k_num]=anglek_data[anglek_cur];
-
-      anglek_phase++;
-
-      break;
-
-
-    case 6: 
-      
-      if (avg_minmax_num>offset_avg_num) {
-        
-
-        if ((anglek_cur>=anglek_start)&&(anglek_cur<=anglek_end)){
-          
-          anglek_minmax[anglek_cur]=min_max;
-          
-        }
-      
-        avg_minmax_num=0;
-
-        if (anglek_cur<anglek_end) {
-          
-          anglek_cur++;
-
-          buf_k[buf_k_num]=anglek_data[anglek_cur];
-
-          
-        }
-        else {
-
-          anglek_tmp=1;
-          anglek_found=anglek_start;
-          for (int i=anglek_start;i<=anglek_end;i++) {
-            if (anglek_minmax[i]<anglek_tmp) {
-              anglek_found=i;
-              anglek_tmp=anglek_minmax[i];
-            }
-            
-          }
-     
-          buf_k[buf_k_num]=anglek_data[anglek_found];                             //use found angle_k
-      
-          anglek_phase++;
-
-
-          
-        }
-
-
-      }
-      
-      break;
-
-
-
-
-
-
-
-
-    case 7: 
-      
-      avg_minmax_num=0;
-      for (int i=anglek_start;i<=anglek_end;i++) {
-        anglek_minmax[i]=1;
-      }
-      anglek_cur=anglek_start;
-
-      buf_k_num=pix_min3_num;
-
-      anglek_data[anglek_start]=buf_k[buf_k_num];
-      for (int i=anglek_start+1;i<anglek_end+1;i++) {
-        anglek_data[i]=anglek_data[i-1]*1.04;
-      }
-
-      buf_k[buf_k_num]=anglek_data[anglek_cur];
-
-      anglek_phase++;
-
-      break;
-
-
-
-    case 8: 
-      
-      if (avg_minmax_num>offset_avg_num) {
-        
-
-        if ((anglek_cur>=anglek_start)&&(anglek_cur<=anglek_end)){
-          
-          anglek_minmax[anglek_cur]=min_max;
-          
-        }
-      
-        avg_minmax_num=0;
-
-        if (anglek_cur<anglek_end) {
-          
-          anglek_cur++;
-
-          buf_k[buf_k_num]=anglek_data[anglek_cur];
-
-          
-        }
-        else {
-
-          anglek_tmp=1;
-          anglek_found=anglek_start;
-          for (int i=anglek_start;i<=anglek_end;i++) {
-            if (anglek_minmax[i]<anglek_tmp) {
-              anglek_found=i;
-              anglek_tmp=anglek_minmax[i];
-            }
-            
-          }
-     
-          buf_k[buf_k_num]=anglek_data[anglek_found];                             //use found angle_k
-      
-          anglek_phase++;
-          anglek_phase=100;
-
-          
-        }
-
-
-      }
-      
-      break;
-
-
-
-    case 100: 
-
-        memcpy(&eeprom_buf[eeprom_buf_k],&buf_k,512);                           //copy buf_k to write buffer
-        crc16=0xFFFF;                                                           //CRC16 calc
-        for (int i=eeprom_buf_k;i<eeprom_buf_k+512;i++) {
-          crc16 = crc_16_step (eeprom_buf[i],crc16);
-        }
-        eeprom_buf[eeprom_buf_k_crc+0]=crc16&0xff;
-        eeprom_buf[eeprom_buf_k_crc+1]=crc16>>8;
-        i2c3_tx_wp=0;                                                           //tx_wp flag reset
-        LL_GPIO_ResetOutputPin(GPIOA, LL_GPIO_PIN_9);                           //WP disable
-        HAL_I2C_Mem_Write_IT(&I2c3Handle, EEPROM_DEVICE_PAGE3, eeprom_buf_k&0xFF, I2C_MEMADD_SIZE_8BIT, &eeprom_buf[eeprom_buf_k], 514); //write buf_k to FLASH
-
-        encoder_state=0x80;                                                     //set "angle_k calibration ready" status
-        backlight_width_en=1;
-        anglek_phase=101;
-
-        start_angk_cal=0;                                                       //reset angle_k calibration flag
-
-        break;
-
-
-    case 101: 
-        break;
-   
-    
-
-     default:
-        break;
+    }
   }
-    
-    
-    
-}  
-    
-    
-}    
-    
-
-
-
-
-
-
-
-
-
-
-
+}
 
 
 /**
   * @brief  АРУ подсветки: удержание амплитуды сигнала в рабочем диапазоне АЦП.
   *
-  * Медленный интегральный регулятор (+-1 тик за 1000 кадров, около 12 раз в
-  * секунду), управляемая величина - ДЛИТЕЛЬНОСТЬ импульса светодиода
-  * backlight_width_ticks (тики TIM4, 1 тик = 1/108 мкс), то есть экспозиция:
-  *     avg_max_data = среднее max_data за avg_amaxX_num = 1000 кадров
-  *     avg_max_data < max_level_pix - 200  -> ширина++  (темно)
-  *     avg_max_data > max_level_pix        -> ширина--  (светло)
-  * Ограничения BACKLIGHT_WIDTH_MIN_TICKS..MAX (2..9400 тиков, т.е. ~0.02..87 мкс).
+  * Медленный интегральный регулятор (+-1 тик за avg_amaxX_num = 10000 кадров,
+  * около 1 раза в секунду), управляемая величина - ДЛИТЕЛЬНОСТЬ импульса
+  * светодиода backlight_width_ticks (тики TIM4, 1 тик = 1/108 мкс), то есть экспозиция:
+  *     avg_max_data = среднее max_data за avg_amaxX_num кадров
+  *     avg_max_data < AGC_LEVEL_LOW  (2000) -> ширина++  (темно)
+  *     avg_max_data > AGC_LEVEL_HIGH (2400) -> ширина--  (светло)
+  * Ограничения AGC_WIDTH_MIN_TICKS..AGC_WIDTH_MAX_TICKS (500..2000 тиков, 4.6..18.5 мкс).
   * Заодно подстраивается тёмновой уровень: adc_offset = avg_max_data / 5.
+  * В текущей сборке регулятор выключен: main() ставит agc_test_disable = 1 и
+  * фиксирует backlight_width_ticks = 2000 (18.5 мкс).
   * Медленность регулятора намеренная: он не должен реагировать на смену сектора,
   * только на загрязнение оптики, старение светодиода и температуру.
   *
@@ -3386,31 +3005,41 @@ void angk_cal() {
   * @retval none
   */
 /*-----------------------------------------------------------------------------------*/
-void dac_ctrl() {
+void dac_ctrl(void)
+{  
+    if (agc_test_disable) {
+        return;
+    }
+    adc_offset = avg_max_data / 5; 
+    /* adc_offset задаётся независимо и здесь не изменяется. */
+    max_level_pix = max_level - adc_offset;
 
-   adc_offset=avg_max_data/5;                                                   //ADC offset calculation
-   max_level_pix = max_level - adc_offset;                                      //max_level_pix calculation
-        
-   lasdac_counter++;
-   avg_amaxX_summ += max_data;
-    
-    if(lasdac_counter>=avg_amaxX_num) {      
-      lasdac_counter=0;    
-      avg_max_data = avg_amaxX_summ/avg_amaxX_num;
-      if (avg_max_data < max_level_pix - 200) {
-        if (backlight_width_ticks < BACKLIGHT_WIDTH_MAX_TICKS) {
-          if (backlight_width_en) backlight_width_ticks++;
-        }
-      }
-      else if (avg_max_data > max_level_pix) {
-        if (backlight_width_ticks > BACKLIGHT_WIDTH_MIN_TICKS) {
-          if (backlight_width_en) backlight_width_ticks--;
-        }
-      }
-      avg_amaxX_summ = 0;
-  }
+    lasdac_counter++;
+    avg_amaxX_summ += max_data;
 
-  
+    if (lasdac_counter < avg_amaxX_num) {
+        return;
+    }
+
+    avg_max_data = avg_amaxX_summ / lasdac_counter;
+
+    lasdac_counter = 0U;
+    avg_amaxX_summ = 0U;
+
+    if (!backlight_width_en) {
+        return;
+    }
+
+    if (avg_max_data < AGC_LEVEL_LOW) {
+        if (backlight_width_ticks < AGC_WIDTH_MAX_TICKS) {
+            backlight_width_ticks++;
+        }
+    }
+    else if (avg_max_data > AGC_LEVEL_HIGH) {
+        if (backlight_width_ticks > AGC_WIDTH_MIN_TICKS) {
+            backlight_width_ticks--;
+        }
+    }
 }
 
 
@@ -3446,32 +3075,16 @@ void dac_ctrl() {
   * @param  ticks длительность задержки в тиках TIM4
   * @retval None
   */
-static void DelayTim4Ticks(uint16_t ticks)
-{
-  if (ticks == 0) ticks = 1;
-
-  LL_TIM_DisableCounter(TIM4);
-  LL_TIM_DisableIT_UPDATE(TIM4);
-  LL_TIM_SetCounter(TIM4, ticks);
-  LL_TIM_ClearFlag_UPDATE(TIM4);
-  LL_TIM_EnableCounter(TIM4);
-
-  while (LL_TIM_IsActiveFlag_UPDATE(TIM4) == 0) {
-  }
-
-  LL_TIM_DisableCounter(TIM4);
-  LL_TIM_ClearFlag_UPDATE(TIM4);
-  LL_TIM_EnableIT_UPDATE(TIM4);
-}
 
 static void Backlight_StartTimer(uint16_t ticks)
 {
   if (ticks == 0) ticks = 1;
 
-  LL_TIM_DisableCounter(TIM4);
-  LL_TIM_SetCounter(TIM4, ticks);
-  LL_TIM_ClearFlag_UPDATE(TIM4);
-  LL_TIM_EnableCounter(TIM4);
+  LL_TIM_DisableCounter(TIM6);
+  LL_TIM_SetAutoReload(TIM6, (uint32_t)(ticks - 1U));
+  LL_TIM_SetCounter(TIM6, 0);
+  LL_TIM_ClearFlag_UPDATE(TIM6);
+  LL_TIM_EnableCounter(TIM6);
 }
 
 /**
@@ -3485,7 +3098,7 @@ static void Backlight_StartTimer(uint16_t ticks)
   */
 static void Backlight_StartFromSI(void)
 {
-  LL_TIM_DisableCounter(TIM4);
+  LL_TIM_DisableCounter(TIM6);
   LL_GPIO_ResetOutputPin(GPIOA, LL_GPIO_PIN_15);
 
   if (backlight_width_ticks == 0) {
@@ -3554,8 +3167,7 @@ void init_vars() {
   }
   eeprom_crc16_offset=eeprom_buf[eeprom_offset_crc] | (eeprom_buf[eeprom_offset_crc+1]<<8);
   if (eeprom_crc16==eeprom_crc16_offset) {
-    memcpy(&offset,&eeprom_buf[eeprom_offset],4);
-    offset_rdy=1;
+    offset_rdy=offset_eeprom_unpack(&eeprom_buf[eeprom_offset],&offset);
   }
 
   //Init lasdac
@@ -3581,7 +3193,7 @@ void init_vars() {
   //compensation BR4
   phase=0;
   for (unsigned char j=0;j<200;j++) {
-   delta_cor[j]=0.01*sin((j-100)*3.1415926/50.+phase);
+   delta_cor[j]=0.01f*arm_sin_f32((float)((j-100)*3.1415926f/50.0f+phase));
   }
 
 
@@ -3602,7 +3214,7 @@ void init_vars() {
   *   - прерывания выполняют только жёсткое реальное время (тактирование линейки,
   *     перекладывание кадра из DMA);
   *   - вся арифметика идёт в while(1) по флагу adc_rdy, выставленному из
-  *     DMA2_Stream3_IRQHandler. Один проход цикла = один кадр линейки (~80 мкс).
+  *     DMA2_Stream3_IRQHandler. Один проход цикла = один кадр линейки (~103 мкс).
   *
   * Порядок инициализации важен:
   *   HAL_Init -> SystemClock_Config (216 МГц от HSE 25 МГц через PLL) ->
@@ -3627,6 +3239,7 @@ int main(void)
 
   // Configure the system clock
   SystemClock_Config();
+  HAL_NVIC_SetPriority(SysTick_IRQn, 4, 0);
   HAL_ResumeTick();
     
   // Enable I-Cache
@@ -3639,13 +3252,13 @@ int main(void)
   MX_ADC1_Init();
   MX_ADC2_Init();
   MX_TIM3_Init();
-  MX_TIM4_Init();
+  MX_TIM6_Init();
   MX_I2C3_Init();
 
   init_vars();                                                                  // init variables
 
   /* Инициализировать Modbus RTU slave: индивидуальный адрес головки, USART1,
-     115200/8E1; библиотека подключит IRQ USART1 и таймер паузы TIM2. */
+     230400/8E1; библиотека подключит IRQ USART1 и таймер паузы TIM2 (t3.5 = 200 мкс). */
   if (eMBInit(MB_RTU, MB_SLAVE_ADDRESS, 1, MB_BAUD, MB_PAR_EVEN, 1) != MB_ENOERR ||
       eMBEnable() != MB_ENOERR) Error_Handler();
 
@@ -3654,73 +3267,140 @@ int main(void)
 
   __enable_irq();                                                               // enable interrupts
   cycles_max=0;
-
+  
+  agc_test_disable = 1U;
+  backlight_width_ticks = 2000;
   // Infinite loop
   while (1)
   {
 
     /* Флаг выставляется из DMA2_Stream3_IRQHandler: в buf_x0 лежит свежий
-       кадр линейки. Весь расчёт ниже должен уложиться в период кадра (~80 мкс),
+       кадр линейки. Весь расчёт ниже должен уложиться в период кадра (~103 мкс),
        контроль - по счётчику тактов DWT (cycles / cycles_max).              */
-    if (adc_rdy == 1) {                                                         // ADC frame ready flag
-
-      copy_data();                                                              // (??? cycles) copy TAOS data
+    if (adc_rdy == 1U) {                                                         // ADC frame ready flag
+      const uint32_t proc_start_cyccnt = KIN1_GetCycleCounter();
+      const uint32_t frame_exp_cyccnt = buf_x0_exp_cyccnt;
+      copy_data();                                                              // copy TAOS data
+      __DMB();
+      adc_rdy = 0U;
 
       find_startpixel();                                                        // (??? cycles) find 1-st startpixel
 
       s_l1 = mes_piks (startpixel1);                                            // (440 cycles) calculate 1-st subpixel coordinates
+      optical_current.edge[0] = optical_peak;
 
       s_l2 = mes_piks (startpixel2);                                            // (308 cycles) calculate 2-nd subpixel coordinates
+      optical_current.edge[1] = optical_peak;
 
-      find_datablock();                                                         // (??? cycles) finding data bits
+      const int valid_edges = s_l1 >= 0.0f && s_l2 > s_l1 && s_l2 <= 127.0f;
+      if (valid_edges) {
+        find_datablock();                                                       // (??? cycles) finding data bits
+        calc_sector();                                                          // (??? cycles) calculate sector number
+        err_corr();                                                             // (??? cycles) error control and correction
+      } else {
+        errorflag = 1U;
+      }
 
-      calc_sector();                                                            // (??? cycles) calculate sector number
+      if (errorflag == 0U && calc_ang()) {
+        find_avg();
+        encoder_calibration_step();
+        cur_ang_E = cur_ang_X;
 
-      err_corr();                                                               // (??? cycles) error control and correction
-
-      /* Угол и все калибровки считаются ТОЛЬКО по достоверному кадру.
-         При errorflag==1 наружу продолжает отдаваться прежнее cur_ang_E.     */
-      if (errorflag==0) {
-
-        calc_ang();                                                             // (??? cycles) calculate angle
-
-        find_avg();                                                             // average calculation
-
-        offset_cal();                                                           // offset calibration
-
-        angk_cal();                                                             // angk calibration
-        
-        angtab_cal();                                                           // angtab calibration
-
-        cur_ang_E=cur_ang_X;
-
+        if (++optical_sequence == 0U) {
+          optical_sequence = 1U;
+        }
+        if (!optical_history_end) {
+          optical_history[optical_sequence & 63U].sequence = optical_sequence;
+          optical_history[optical_sequence & 63U].dma_frame = adc_buffer_sequence;
+          optical_history[optical_sequence & 63U].busy = adc_busy_at_copy;
+          optical_history[optical_sequence & 63U].rejected_peaks = rejected_peaks;
+          optical_history[optical_sequence & 63U].rejected_sector = rejected_sector;
+          optical_history[optical_sequence & 63U].rejected_angle = rejected_angle;
+          optical_history[optical_sequence & 63U].angle = cur_ang_E;
+          if (optical_jump.ready && optical_sequence - optical_jump.after.sequence >= 16U) {
+            __DMB();
+            optical_history_end = optical_sequence;
+          }
+        }
+        if (!optical_jump.ready) {
+          optical_current.sequence = optical_sequence;
+          optical_current.sector = (uint32_t)sector;
+          optical_current.angle = cur_ang_E;
+          const float step = fabsf(optical_current.angle - optical_previous.angle);
+          if (optical_previous.sequence >= 64U && step >= 0.035f && step <= 0.065f) {
+            optical_jump.before = optical_previous;
+            optical_jump.after = optical_current;
+            for (unsigned i = 0; i < 128U; ++i) {
+              optical_jump.pixels[i] = buf_x1[i];
+            }
+            __DMB();
+            optical_jump.ready = 1U;
+          }
+          optical_previous = optical_current;
+        }
+      } else if (!valid_edges) {
+        ++rejected_peaks;
+        if (!optical_reject.ready && optical_sequence >= 64U) {
+          optical_reject.dma_frame = adc_buffer_sequence;
+          optical_reject.previous_sequence = optical_sequence;
+          optical_reject.start[0] = startpixel1;
+          optical_reject.start[1] = startpixel2;
+          optical_reject.peak[0] = optical_current.edge[0].peak;
+          optical_reject.peak[1] = optical_current.edge[1].peak;
+          optical_reject.position[0] = s_l1;
+          optical_reject.position[1] = s_l2;
+          for (unsigned i = 0; i < 128U; ++i) {
+            optical_reject.raw[i] = buf_x0[i];
+            optical_reject.pixels[i] = buf_x1[i];
+          }
+          __DMB();
+          optical_reject.ready = 1U;
+        }
+      } else if (errorflag) {
+        ++rejected_sector;
+      } else {
+        ++rejected_angle;
+        errorflag = 1U;
+        sector_history_valid = 0U;
       }
 
 
-      /* Обновить текущий результат только после окончания расчёта кадра.
+      /* Публикуем кадр с точной меткой середины экспозиции DWT (216 МГц).
          При errorflag!=0 сохранённый старый угол НЕ считается валидным SNAP. */
-      snapshot_publish(cur_ang_E, (uint16_t)sector, errorflag,
-                       encoder_state, HAL_GetTick());
+      snapshot_publish_timed(cur_ang_E, (uint16_t)sector, errorflag,
+                             encoder_state, frame_exp_cyccnt);
       dac_ctrl();                                                               // DAC ctrl
 
-      SCB_InvalidateDCache_by_Addr((uint32_t *)aADCxConvertedData,((2+31)/32)*32);//force to let update caches again with memory content to see the changes
-      Vsense=(aADCxConvertedData[0]*3.3f)/4095.0f;                              // calculate Temperature
-      Temperature=((Vsense-V25)*1000/Avg_Slope)+25.0f;
+      SCB_InvalidateDCache_by_Addr((uint32_t *)aADCxConvertedData,((2+31)/32)*32);
+      Vsense = (aADCxConvertedData[0] * 3.3f) / 4095.0f;
+      Temperature = ((Vsense - V25) * 1000.0f / Avg_Slope) + 25.0f;
 
-      cycles = KIN1_GetCycleCounter();                                          // get cycle counter
-      KIN1_DisableCycleCounter();                                               // disable counting if not used any more
-      if (cycles>cycles_max) cycles_max=cycles;                                 // find maximum cycle counter
-
-      adc_rdy=0;                                                                // ADC frame ready flag
+      /* DWT->CYCCNT работает непрерывно (free-running), обеспечивая единую шкалу
+         времени 4.63 нс между экспозицией линейки и приёмом байтов SNAP в USART1. */
+      cycles = KIN1_GetCycleCounter() - proc_start_cyccnt;
+      if (cycles > cycles_max) cycles_max = cycles;
 
     }
 
-    /* Разбор Modbus в том же суперцикле: SNAP фиксирует последний кадр,
-       FC06 holding[1] вызывает encoder_calibration_command(). Обработчик
-       задаёт флаги/фазы; offset_cal/angk_cal/angtab_cal выше выполняют шаги
-       по валидным кадрам и выставляют состояния завершения. SPI не нужен. */
-    if (eMBPoll() != MB_ENOERR) Error_Handler();
+    /* Разбор адресных запросов Modbus в суперцикле (вещательный SNAP уже
+       зафиксирован в TIM2_IRQHandler): FC06 holding[1] вызывает
+       encoder_calibration_command(), а encoder_calibration_step() выше продвигает
+       единственный активный автомат по достоверным кадрам. */
+        /*
+     * Обычно первый вызов разбирает EV_FRAME_RECEIVED,
+     * второй — поставленный им EV_EXECUTE.
+     * Ограничение оставляет время обработке энкодера.
+     */
+    for (unsigned mb_step = 0; mb_step < 2U; ++mb_step) {
+        eMBErrorCode mb_status = eMBPoll();
 
+        /*
+         * Повреждённый RTU-кадр — ошибка обмена, не причина
+         * останавливать измерения или считать периферию неисправной.
+         */
+        if (mb_status != MB_ENOERR && mb_status != MB_EIO)
+            Error_Handler();
+    }
   }
 
 }
@@ -3906,7 +3586,7 @@ static void MX_ADC2_Init(void)
   LL_DMA_SetMemoryIncMode(DMA2, LL_DMA_STREAM_3, LL_DMA_MEMORY_INCREMENT);
   LL_DMA_SetPeriphSize(DMA2, LL_DMA_STREAM_3, LL_DMA_PDATAALIGN_HALFWORD);
   LL_DMA_SetMemorySize(DMA2, LL_DMA_STREAM_3, LL_DMA_PDATAALIGN_HALFWORD);
-  LL_DMA_SetDataLength(DMA2, LL_DMA_STREAM_3, 132);
+  LL_DMA_SetDataLength(DMA2, LL_DMA_STREAM_3, OPTICAL_LINE_CLOCKS);
   LL_DMA_SetMemoryAddress(DMA2, LL_DMA_STREAM_3, (uint32_t)&ADC_VAL[0]);
   LL_DMA_SetPeriphAddress(DMA2, LL_DMA_STREAM_3, (uint32_t) &ADC2->DR);
   LL_DMA_DisableFifoMode(DMA2, LL_DMA_STREAM_3);
@@ -3978,12 +3658,42 @@ static void MX_ADC2_Init(void)
   *   частота обновления = 108 МГц / 33 = 3.27 МГц,
   *   режим OCMODE_TOGGLE переключает вывод раз за период =>
   *   T-CLK = 1.64 МГц (предел TSL1401CL - 8 МГц).
-  * Полный кадр 128 пикселей = около 78 мкс, то есть примерно 12800 кадров/с.
+  * Считывание кадра (132 такта T-CLK) занимает 80.7 мкс; вместе с паузой tqt = 20 мкс
+  * и перезапуском в DMA2_Stream3_IRQHandler период кадра ~103 мкс (~9.7 тыс. кадров/с).
   * Тот же сигнал заведён на PB11 и служит триггером ADC2, а в обработчике кадра
   * состояние PC6 опрашивается напрямую для привязки импульса SI к фронту такта.
   * @param None
   * @retval None
   */
+
+static void init_hardware_si(void)
+{
+  LL_APB1_GRP1_EnableClock(LL_APB1_GRP1_PERIPH_TIM4);
+  LL_APB2_GRP1_EnableClock(LL_APB2_GRP1_PERIPH_TIM8);
+
+  TIM4->PSC = 0;
+  TIM4->ARR = 2U * OPTICAL_LINE_CLOCKS - 1U;
+  TIM4->EGR = TIM_EGR_UG;
+  TIM4->CNT = TIM4->ARR - 3U; /* Even phase: first start four TIM3 updates after clock start. */
+  LL_TIM_SetTriggerInput(TIM4, LL_TIM_TS_ITR2);
+  LL_TIM_SetClockSource(TIM4, LL_TIM_CLOCKSOURCE_EXT_MODE1);
+  LL_TIM_SetTriggerOutput(TIM4, LL_TIM_TRGO_UPDATE);
+
+  TIM8->PSC = 0;
+  TIM8->ARR = 95;
+  TIM8->CCR2 = 24; /* At 216 MHz: nominal 111 ns delay, 333 ns high. */
+  TIM8->EGR = TIM_EGR_UG;
+  LL_TIM_OC_SetMode(TIM8, LL_TIM_CHANNEL_CH2, LL_TIM_OCMODE_PWM2);
+  LL_TIM_SetOnePulseMode(TIM8, LL_TIM_ONEPULSEMODE_SINGLE);
+  LL_TIM_SetTriggerInput(TIM8, LL_TIM_TS_ITR2);
+  LL_TIM_SetSlaveMode(TIM8, LL_TIM_SLAVEMODE_TRIGGER);
+  LL_TIM_CC_EnableChannel(TIM8, LL_TIM_CHANNEL_CH2);
+  LL_TIM_EnableAllOutputs(TIM8);
+  LL_GPIO_SetAFPin_0_7(GPIOC, LL_GPIO_PIN_7, LL_GPIO_AF_3);
+  LL_GPIO_SetPinMode(GPIOC, LL_GPIO_PIN_7, LL_GPIO_MODE_ALTERNATE);
+  LL_TIM_EnableCounter(TIM4);
+}
+
 static void MX_TIM3_Init(void)
 {
 
@@ -4041,10 +3751,9 @@ static void MX_TIM3_Init(void)
   HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
 
-  // Enable counter
-  HAL_TIM_Base_Start(&htim3);
-  // Enable output channel 1
-  HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
+  init_hardware_si();
+  LL_TIM_CC_EnableChannel(TIM3, LL_TIM_CHANNEL_CH1);
+  LL_TIM_EnableCounter(TIM3);
 
 
 
@@ -4065,20 +3774,19 @@ static void MX_TIM3_Init(void)
   * @param None
   * @retval None
   */
-static void MX_TIM4_Init(void)
+static void MX_TIM6_Init(void)
 {
-  LL_APB1_GRP1_EnableClock(LL_APB1_GRP1_PERIPH_TIM4);
+  LL_APB1_GRP1_EnableClock(LL_APB1_GRP1_PERIPH_TIM6);
 
-  LL_TIM_DisableCounter(TIM4);
-  LL_TIM_SetPrescaler(TIM4, 0);
-  LL_TIM_SetCounterMode(TIM4, LL_TIM_COUNTERMODE_DOWN);
-  LL_TIM_SetAutoReload(TIM4, 0xFFFF);
-  LL_TIM_SetCounter(TIM4, 0);
-  LL_TIM_ClearFlag_UPDATE(TIM4);
-  LL_TIM_EnableIT_UPDATE(TIM4);
+  LL_TIM_DisableCounter(TIM6);
+  LL_TIM_SetPrescaler(TIM6, 0);
+  LL_TIM_SetAutoReload(TIM6, 0xFFFF);
+  LL_TIM_SetCounter(TIM6, 0);
+  LL_TIM_ClearFlag_UPDATE(TIM6);
+  LL_TIM_EnableIT_UPDATE(TIM6);
 
-  NVIC_SetPriority(TIM4_IRQn, 1);
-  NVIC_EnableIRQ(TIM4_IRQn);
+  NVIC_SetPriority(TIM6_DAC_IRQn, 1);
+  NVIC_EnableIRQ(TIM6_DAC_IRQn);
 }
 /**
   * @brief  DAC (ЦАП) канал 1 -> PA4: аналоговая уставка тока лазера/подсветки.
@@ -4245,7 +3953,10 @@ static void MX_GPIO_Init(void)
   * @brief  СЕРДЦЕ СИСТЕМЫ: обработчик завершения кадра фотолинейки.
   *
   * Вызывается, когда DMA закончил перекладывать 132 отсчёта АЦП. Делает:
-  *   1) перезапускает счётчик тактов DWT (начало отсчёта времени обработки кадра);
+  *   1) счётчик тактов DWT здесь НЕ сбрасывается: он идёт непрерывно и даёт
+  *      единую шкалу времени (метка экспозиции кадра, метки байтов USART1).
+  *      modbus_poll_rx_cyccnt() трижды за обработчик опрашивает флаг RXNE и
+  *      запоминает момент прихода байта, попавшего на запрещённые прерывания;
   *   2) __disable_irq() - дальше идёт критичная по времени последовательность
   *      формирования кадра, прерывать её нельзя;
   *   3) инвалидирует кэш данных для ADC_VAL/ADC_VAL2 - DMA писал в ОЗУ напрямую,
@@ -4262,57 +3973,44 @@ static void MX_GPIO_Init(void)
   */
 void DMA2_Stream3_IRQHandler(void)
 {
-  /* USER CODE BEGIN DMA2_Stream3_IRQn 0 */
-  if(LL_DMA_IsActiveFlag_TC3(DMA2) == 1)
-  {
+  if (LL_DMA_IsActiveFlag_TC3(DMA2) == 1) {
     LL_DMA_ClearFlag_TC3(DMA2);
+    modbus_poll_rx_cyccnt();
 
-    KIN1_ResetCycleCounter();                                                   // reset cycle counter
-    KIN1_EnableCycleCounter();                                                  // start counting
-
-    __disable_irq ();
-
-    SCB_InvalidateDCache_by_Addr((uint32_t *)ADC_VAL,((132*2+31)/32)*32);//force to let update caches again with memory content to see the changes
-    SCB_InvalidateDCache_by_Addr((uint32_t *)ADC_VAL2,((132*2+31)/32)*32);//force to let update caches again with memory content to see the changes
-
-    while (!LL_GPIO_IsInputPinSet(GPIOC, LL_GPIO_PIN_6)) {
-    }
-  
-    while (LL_GPIO_IsInputPinSet(GPIOC, LL_GPIO_PIN_6)) {
-    }
-
-    LL_TIM_DisableCounter(TIM3);                                                 // hold T-CLK low for TSL1401 tqt
-    DelayTim4Ticks((uint16_t)TSL1401_TQT_TIM_TICKS);
-
-    LL_GPIO_SetOutputPin(GPIOC, LL_GPIO_PIN_7);
+    const uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    const uint32_t si_cyccnt = KIN1_GetCycleCounter();
     Backlight_StartFromSI();
-    LL_TIM_EnableCounter(TIM3);
 
-    while (!LL_GPIO_IsInputPinSet(GPIOC, LL_GPIO_PIN_6)) {
+    const uint32_t new_exp_cyccnt =
+        si_cyccnt +
+        (uint32_t)backlight_delay_ticks * 2U +
+        (uint32_t)backlight_width_ticks;
+    const uint32_t frame_exp_cyccnt = exp_cyccnt_pipe[0];
+    exp_cyccnt_pipe[0] = exp_cyccnt_pipe[1];
+    exp_cyccnt_pipe[1] = new_exp_cyccnt;
+
+    if (LL_DMA_GetCurrentTargetMem(DMA2, LL_DMA_STREAM_3) == LL_DMA_CURRENTTARGETMEM1) {
+      adc_addr = &ADC_VAL[0];
+    } else {
+      adc_addr = &ADC_VAL2[0];
     }
-
-    LL_GPIO_ResetOutputPin(GPIOC, LL_GPIO_PIN_7);
-
-    // copy data to buffer
-    if (LL_DMA_GetCurrentTargetMem(DMA2, LL_DMA_STREAM_3)==LL_DMA_CURRENTTARGETMEM0) {
-      adc_addr=ADC_VAL+2;
+#if TAOS_USE_DCACHE
+    SCB_InvalidateDCache_by_Addr((uint32_t *)adc_addr, (int32_t)sizeof(ADC_VAL));
+#endif
+    ++adc_frame_sequence;
+    if (adc_rdy == 0U) {
+      memcpy(&buf_x0[0], &adc_addr[2], 256);
+      buf_x0_exp_cyccnt = frame_exp_cyccnt;
+      adc_buffer_sequence = adc_frame_sequence;
+      adc_busy_at_copy = adc_busy_count;
+      adc_rdy = 1U;
+    } else {
+      ++adc_busy_count;
+      ++adc_dropped_frames;
     }
-    else {
-      adc_addr=ADC_VAL2+2;
-    }
-    if (adc_rdy == 0) {
-      memcpy(buf_x0,adc_addr,256);                                                
-      adc_rdy=1;
-    }
-
-   __enable_irq (); 
-
-
+    __set_PRIMASK(primask);
   }
-
-  /* USER CODE END DMA2_Stream3_IRQn 0 */
-  
-
 }
 
 
@@ -4328,11 +4026,11 @@ void DMA2_Stream3_IRQHandler(void)
   * TIM4 на backlight_width_ticks (состояние WIDTH).
   * Состояние WIDTH: истекла длительность вспышки -> выключить светодиод, IDLE.
   */
-void TIM4_IRQHandler(void)
+void TIM6_DAC_IRQHandler(void)
 {
-  if(LL_TIM_IsActiveFlag_UPDATE(TIM4) == 1) {
-    LL_TIM_ClearFlag_UPDATE(TIM4);
-    LL_TIM_DisableCounter(TIM4);
+  if (LL_TIM_IsActiveFlag_UPDATE(TIM6) == 1) {
+    LL_TIM_ClearFlag_UPDATE(TIM6);
+    LL_TIM_DisableCounter(TIM6);
 
     if (backlight_timer_state == BACKLIGHT_STATE_DELAY) {
       LL_GPIO_SetOutputPin(GPIOA, LL_GPIO_PIN_15);
@@ -4383,9 +4081,9 @@ void HAL_I2C_MspInit(I2C_HandleTypeDef *hi2c)
     
     //##-3- Configure the NVIC for I2C ########################################
     // NVIC for I2Cx
-    HAL_NVIC_SetPriority(I2C3_ER_IRQn, 0, 3);
-    HAL_NVIC_EnableIRQ(I2C3_ER_IRQn);     
-    HAL_NVIC_SetPriority(I2C3_EV_IRQn, 0, 4);
+    HAL_NVIC_SetPriority(I2C3_ER_IRQn, 5, 0);
+    HAL_NVIC_EnableIRQ(I2C3_ER_IRQn);
+    HAL_NVIC_SetPriority(I2C3_EV_IRQn, 5, 0);
     HAL_NVIC_EnableIRQ(I2C3_EV_IRQn);
 
 
@@ -4473,14 +4171,12 @@ void HAL_I2C_MasterRxCpltCallback(I2C_HandleTypeDef *I2cHandle)
   */
 void HAL_I2C_ErrorCallback(I2C_HandleTypeDef *I2cHandle)
 {
-  /** Error_Handler() function is called when error occurs.
-    * 1- When Slave don't acknowledge it's address, Master restarts communication.
-    * 2- When Master don't acknowledge the last data transferred, Slave don't care in this example.
-    */
-  if (HAL_I2C_GetError(I2cHandle) != HAL_I2C_ERROR_AF)
+  /* При сбое шины I2C возвращаем аппаратную защиту записи WP (PA9 = 1);
+     флаг i2c3_tx_wp остаётся 0, чтобы LIVE[0x101] не сообщил ложную готовность EEPROM. */
+  if (I2cHandle == &I2c3Handle)
   {
-
-
+    i2c3_err = 1U;
+    LL_GPIO_SetOutputPin(GPIOA, LL_GPIO_PIN_9);
   }
 }
 

@@ -1,13 +1,20 @@
 /*
- * Автомат режимов master: поиск slave, рабочий poll и отдельный calib (UTF-8).
+ * Автомат режимов ESP32 master: ручной поиск ведомых, рабочий poll и калибровка calib.
  *
- * Только scan → SCAN всех ID 1..247 → IDLE с сохранённым списком.
- * poll/calib используют явные ID или результат завершённого ручного scan.
- * poll → повторение SNAP/STATUS/READ до stop.
- * calib → CONFIRM → next → CALIB → CONFIRM следующего этапа/головки.
- * Шесть этапов: 14 → 13 → 11 → 12 → 14 → 13; затем STOP и проверка 00.
- * Ошибка прерывает весь список с попыткой STOP. Резервного копирования,
- * управления двигателем и восстановления коэффициентов здесь нет.
+ * Архитектура управления калибровкой (единая точка оркестрации):
+ *   - Полная последовательность этапов задаётся ИСКЛЮЧИТЕЛЬНО здесь, на мастере:
+ *         0x14 (buf_k) -> 0x13 (offset) -> 0x11 (ang_tab, проход 1) -> 0x12 (ang_tab, проход 2),
+ *     после чего отправляется 0x10 (STOP) с проверкой возврата в состояние 0x00.
+ *   - Ведомая головка STM32 не содержит сквозного сценария и исполняет не более
+ *     одного атомарного этапа за раз (Src/encoder_calibration.c).
+ *   - Взаимное исключение режимов гарантировано: во время WF_CONFIRM / WF_CALIB
+ *     широковещательный SNAP и рабочий опрос poll полностью остановлены.
+ *
+ * Переходы режимов:
+ *   scan  -> WF_SCAN (чтение FC04 по всем ID 1..247) -> WF_IDLE с кэшем в ОЗУ;
+ *   poll  -> WF_POLL (цикл SNAP + FC04 0..10 по таймеру) до команды stop;
+ *   calib -> WF_CONFIRM -> next -> WF_CALIB -> WF_CONFIRM следующего этапа/головки.
+ * Ошибка связи, таймаут или неожиданное состояние прерывают весь список с отправкой STOP.
  *
  * Все аппаратные зависимости вынесены в workflow_io_t: один и тот же код
  * исполняется на ESP32 и в tests/host/workflow_test.c с подменённым транспортом.
@@ -17,11 +24,17 @@
 #include <stdio.h>
 #include <string.h>
 
-#define CAL_TIMEOUT_MS 600000U /* 10 минут на этап, включая EEPROM */
-#define CAL_MAX_FAILURES 5     /* Успешное LIVE-чтение обнуляет счётчик ошибок. */
-/* Команда → ожидаемое состояние выполнения → состояние завершения.
- * Повтор buf_k/offset после двух проходов ang_tab учитывает связь коэффициентов.
- * Подсказка описывает ручное вращение: двигателем этот модуль не управляет. */
+#define CAL_TIMEOUT_MS 6000000U /* 100 минут на этап, включая запись EEPROM */
+#define CAL_MAX_FAILURES 5     /* Успешное LIVE-чтение обнуляет счётчик сбоев */
+
+/* Строгий физический порядок этапов:
+ *   1) 0x14 (buf_k)   — выравнивание чувствительности пикселей [6..126] для несмещённой
+ *                       субпиксельной оценки реперов s_l1, s_l2 в BR4_C();
+ *   2) 0x13 (offset)  — выбор точки съёма по минимуму min_max на уже выровненных реперах;
+ *   3) 0x11, 0x12     — двухпроходное замыкание шкалы ang_tab[144] в симметричном стробе
+ *                       относительно найденного offset ([offset - 26..25] / [offset + 25..26]).
+ * Изменение buf_k или offset после расчёта ang_tab без нового замыкания нарушило бы
+ * согласованность таблицы секторов с рабочей геометрией линейки. */
 static const struct {
     uint16_t command, busy, done;
     const char *instruction;
@@ -30,9 +43,9 @@ static const struct {
     {0x13, 0x50, 0x60, "offset: rotate uniformly, either direction, 10..40 rpm"},
     {0x11, 0x10, 0x20, "ang_tab pass 1: INCREASING angle, 5..20 rpm"},
     {0x12, 0x30, 0x40, "ang_tab pass 2: REVERSE rotation, 5..20 rpm"},
-    {0x14, 0x70, 0x80, "buf_k repeat: rotate uniformly, either direction, 10..40 rpm"},
-    {0x13, 0x50, 0x60, "offset repeat: rotate uniformly, either direction, 10..40 rpm"}
 };
+
+unsigned num_steps = sizeof steps / sizeof steps[0];
 
 /* Разбираем цифры вручную: запрет знаков/hex и проверка границы после каждой
  * цифры исключают переполнение даже при очень длинном ошибочном числе.
@@ -118,9 +131,9 @@ static void abort_calibration(workflow_t *w, const char *reason)
 static void confirm_step(workflow_t *w)
 {
     w->state = WF_CONFIRM;
-    message(w, "CALIB head %u/%u id=%u step %u/6: %s. Type next to confirm, stop to cancel.",
+    message(w, "CALIB head %u/%u id=%u step %u/%u: %s. Type next to confirm, stop to cancel.",
             (unsigned)w->head + 1, (unsigned)w->count, w->ids[w->head],
-            (unsigned)w->step + 1, steps[w->step].instruction);
+            (unsigned)w->step + 1, num_steps, steps[w->step].instruction);
 }
 
 /* Нулевой state соответствует WF_IDLE. seq сохраняется при смене режимов,
@@ -194,7 +207,7 @@ void workflow_command(workflow_t *w, const command_t *command)
         w->found_count = 0;
         w->scan_id = 1;
         w->state = WF_SCAN;
-        message(w, "Scanning ALL Modbus IDs 1..247 (about 2 minutes); stop cancels. No writes.");
+        message(w, "Scanning ALL Modbus IDs 1..247 (~2.1 s); stop cancels. No writes.");
         return;
     }
     /* Явные ID не требуют scan и не сверяются с потенциально устаревшим
@@ -269,9 +282,9 @@ void workflow_tick(workflow_t *w)
         /* Код done может появиться раньше завершения передачи I2C.
          * Ждём оба условия; EEPROM_READY не заменяет проверку CRC после reboot. */
         if (r[0] != steps[w->step].done || r[1] != 1) return;
-        if (++w->step == sizeof steps / sizeof steps[0]) {
+        if (++w->step == num_steps) {
             if (!stop_head(w)) { w->state = WF_IDLE; return; }
-            message(w, "CALIB id=%u COMPLETE (6 stages, EEPROM transfer complete)", w->ids[w->head]);
+            message(w, "CALIB id=%u COMPLETE (%u stages, EEPROM transfer complete)", w->ids[w->head], num_steps);
             if (++w->head == w->count) {
                 message(w, "CALIB list complete. Verify EEPROM CRC after head reboot via SWD.");
                 w->state = WF_IDLE;
