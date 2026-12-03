@@ -104,10 +104,11 @@ uint32_t pc_sync_compensate_udeg(pc_head_sync_t *st,
 
             int64_t corr;
             if (k == 1U) {
-                /* Исходный расчёт без округления скорости. */
+                /* Исходный расчёт без округления скорости;
+                 * |d_udeg * age_us| <= 1.8e8 * 20000 = 3.6e12. */
                 corr = pc_sync_div_round(d_udeg * (int64_t)age_us, dt_us);
             } else {
-                /* |omega_mean_q16 * age_us| <= 2.4e10 * 2500 = 5.9e13 << 9.2e18:
+                /* |omega_mean_q16 * age_us| <= 2.4e10 * 20000 = 4.8e14 << 9.2e18:
                  * делить до умножения не нужно, округление - одно, в конце. */
                 corr = pc_sync_div_round(st->omega_mean_q16 * (int64_t)age_us,
                                          PC_SYNC_OMEGA_SCALE);

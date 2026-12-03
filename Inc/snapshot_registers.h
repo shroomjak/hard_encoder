@@ -22,6 +22,17 @@ void snapshot_publish(float angle_deg, uint16_t sector, uint8_t error,
 void snapshot_publish_timed(float angle_deg, uint16_t sector, uint8_t error,
                             uint8_t encoder_state, uint32_t exp_cyccnt);
 
+/* То же для угла, уже переведённого в мкград [0, 360000000) - без потерь на
+ * округлении float (например, скользящее среднее по кадрам). exp_cyccnt -
+ * момент, к которому относится угол (для среднего - центр тяжести меток
+ * экспозиции окна): от него при фиксации SNAP считается age_us. */
+void snapshot_publish_udeg_timed(uint32_t angle_udeg, uint16_t sector, uint8_t error,
+                                 uint8_t encoder_state, uint32_t exp_cyccnt);
+
+/* Точный перевод угла float [0, 360) в мкград - тот же, что при фиксации
+ * снимка (невалидный или отрицательный угол -> 0). */
+uint32_t snapshot_angle_deg_to_udeg(float angle_deg);
+
 /* Зафиксировать тактовую метку DWT последнего байта принятого RTU-кадра
  * (вызывается из обработчика таймера t3.5 перед разбором кадра). */
 void snapshot_set_rx_cyccnt(uint32_t rx_cyccnt);

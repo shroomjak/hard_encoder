@@ -52,6 +52,7 @@
 #include "mb.h"
 #include "modbus_board.h"
 #include "snapshot_registers.h"
+#include "encoder_protocol.h"
 #include "encoder_calibration.h"
 #include "math.h"
 #include "arm_math.h"
@@ -2692,6 +2693,219 @@ void find_avg() {
     }
 
 }
+
+
+
+
+/**
+  * @brief  СКОЛЬЗЯЩЕЕ СРЕДНЕЕ ВЫДАВАЕМОГО УГЛА (снимок SNAP для мастера).
+  *
+  * ЗАЧЕМ. Угол считается на каждом кадре (~9.7 кГц), а мастер опрашивает головку
+  * с частотой ~100 Гц: мгновенный угол одного кадра несёт весь шум кадра, а
+  * остальные ~99 кадров между опросами пропадают. Поэтому в снимок публикуется
+  * среднее по последним OUT_AVG_N принятым кадрам (идея та же, что в find_avg()):
+  * шум независимых кадров падает в sqrt(OUT_AVG_N) раз (в 10 раз при N = 100).
+  *
+  * МЕТКА ВРЕМЕНИ. При равномерном вращении среднее угла по окну равно углу в
+  * момент ЦЕНТРА ТЯЖЕСТИ окна, а не в момент последнего кадра: при N = 100 это на
+  * (N - 1) / 2 кадра ~ 5.1 мс раньше. Поэтому вместе со средним публикуется среднее
+  * меток середины экспозиции кадров окна - от него головка считает age_us при SNAP
+  * (~5.1..5.4 мс вместо ~0.02..0.23 мс), и мастер (pc_sync_compensate_udeg)
+  * приводит угол к моменту SNAP. С меткой последнего кадра угол отставал бы на
+  * omega * 5.1 мс (0.6 град при 120 град/с).
+  *
+  * ТОЧНОСТЬ. Сумма 100 углов во float, как в find_avg(), теряет единицы угловых
+  * секунд (шаг float около 36000 - 0.004 град) и ломается на переходе 0/360.
+  * Здесь углы кадров хранятся в мкград (uint32), а суммы - точные целые суммы
+  * смещений от самого старого кадра окна (out_avg_wrap() учитывает переход
+  * 0/360); при сдвиге окна опора переносится за O(1), ошибка не накапливается.
+  *
+  * ЗАЩИТА.
+  *   - разрыв: между принятыми кадрами (или после последнего из них) прошло
+  *     больше OUT_AVG_MAX_GAP_US - окно сбрасывается, без новых кадров снимок
+  *     недостоверен (error = 1);
+  *   - кадры старше OUT_AVG_MAX_SPAN_US от свежего и размах окна больше
+  *     OUT_AVG_MAX_ANGLE_SPAN_UDEG (очень высокая скорость) выбрасываются;
+  *   - грубый выброс: неверно прочитанный сектор даёт ошибку 2.5 град, а среднее
+  *     размазало бы её на всё окно (0.025 град = 90 угл. с на 10 мс). Поэтому кадр,
+  *     отклонившийся от прогноза по средней скорости окна больше чем на
+  *     OUT_AVG_OUTLIER_UDEG (при одном кадре в окне - шаг больше
+  *     OUT_AVG_FIRST_STEP_UDEG), в окно не берётся; OUT_AVG_MAX_OUTLIERS таких подряд -
+  *     это реальный скачок угла, и окно начинается заново.
+  * Отбракованный кадр (errorflag) окно не портит: снимок остаётся средним уже
+  * принятых кадров со своей меткой времени.
+  * OUT_AVG_N = 1 - выдача угла каждого кадра, как раньше (но без потерь float).
+  */
+/*-----------------------------------------------------------------------------------*/
+#define OUT_AVG_N                    100U        /* кадров в окне, ~10.3 мс */
+#define OUT_AVG_MAX_GAP_US           2000U       /* ~20 кадров без принятого угла */
+#define OUT_AVG_MAX_SPAN_US          15000U      /* окно не длиннее 15 мс */
+#define OUT_AVG_MAX_ANGLE_SPAN_UDEG  90000000    /* развёртка 0/360 однозначна */
+#define OUT_AVG_OUTLIER_UDEG         250000      /* 0.25 град от прогноза */
+#define OUT_AVG_FIRST_STEP_UDEG      2000000     /* 2 град: сектор 2.5 град отсекается */
+#define OUT_AVG_MAX_OUTLIERS         3U
+#define OUT_AVG_FULL_TURN_UDEG       360000000
+#define OUT_AVG_HALF_TURN_UDEG       180000000
+
+#if (OUT_AVG_N < 1U)
+#error "OUT_AVG_N must be >= 1"
+#endif
+
+typedef struct {
+  uint32_t angle_udeg[OUT_AVG_N];    /* угол кадра, мкград [0, 360e6) */
+  uint32_t exp_cyccnt[OUT_AVG_N];    /* середина экспозиции кадра, такты DWT */
+  int64_t  sum_angle;                /* SUM wrap(angle_i - angle[oldest]), мкград */
+  uint64_t sum_time;                 /* SUM (exp_i - exp[oldest]), такты DWT */
+  uint32_t oldest;                   /* индекс самого старого кадра = опора сумм */
+  uint32_t count;                    /* кадров в окне, 0..OUT_AVG_N */
+  uint32_t outliers;                 /* подряд отброшенных выбросов */
+} out_avg_window_t;
+
+static out_avg_window_t out_avg;
+uint32_t out_avg_angle_udeg;         /* последнее опубликованное среднее, мкград */
+uint32_t out_avg_exp_cyccnt;         /* его метка: центр тяжести меток экспозиции */
+uint32_t out_avg_resets;             /* отладка: сбросы непустого окна */
+uint32_t out_avg_rejected;           /* отладка: отброшенные выбросы */
+
+/* Разность углов a - b в мкград, приведённая к (-180, 180] град. */
+static int32_t out_avg_wrap(uint32_t a, uint32_t b)
+{
+  int32_t d = (int32_t)a - (int32_t)b;                                          // a, b < 360e6 < 2^31
+  if (d > OUT_AVG_HALF_TURN_UDEG) {
+    d -= OUT_AVG_FULL_TURN_UDEG;
+  } else if (d <= -OUT_AVG_HALF_TURN_UDEG) {
+    d += OUT_AVG_FULL_TURN_UDEG;
+  }
+  return d;
+}
+
+/* Деление с округлением к ближайшему (половина - от нуля), den > 0. */
+static int64_t out_avg_div_round(int64_t num, int64_t den)
+{
+  return (num >= 0) ? (num + den / 2) / den : (num - den / 2) / den;
+}
+
+static void out_avg_reset(void)
+{
+  if (out_avg.count != 0U) {
+    ++out_avg_resets;
+  }
+  out_avg.count = 0U;
+  out_avg.outliers = 0U;
+  out_avg.sum_angle = 0;
+  out_avg.sum_time = 0U;
+}
+
+/* Убрать самый старый кадр; опорой сумм становится следующий за ним. */
+static void out_avg_pop(void)
+{
+  out_avg_window_t *w = &out_avg;
+  const uint32_t prev = w->oldest;
+
+  w->oldest = (prev + 1U == OUT_AVG_N) ? 0U : (prev + 1U);
+  if (--w->count == 0U) {
+    w->sum_angle = 0;
+    w->sum_time = 0U;
+    return;
+  }
+  /* Вклад опорного кадра в суммы нулевой. При переносе опоры на следующий кадр
+     смещения всех оставшихся count кадров уменьшаются на одну и ту же величину. */
+  const int32_t d_angle = out_avg_wrap(w->angle_udeg[w->oldest], w->angle_udeg[prev]);
+  const uint32_t d_time = w->exp_cyccnt[w->oldest] - w->exp_cyccnt[prev];
+  w->sum_angle -= (int64_t)d_angle * (int64_t)w->count;
+  w->sum_time -= (uint64_t)d_time * (uint64_t)w->count;
+}
+
+/**
+  * @brief  Добавить в окно угол принятого кадра.
+  * @param  angle_udeg угол кадра, мкград [0, 360e6)
+  * @param  exp_cyccnt метка середины экспозиции кадра (DWT)
+  */
+static void out_avg_push(uint32_t angle_udeg, uint32_t exp_cyccnt)
+{
+  out_avg_window_t *w = &out_avg;
+
+  if (w->count != 0U) {
+    const uint32_t newest = (w->oldest + w->count - 1U) % OUT_AVG_N;
+    const uint32_t gap = exp_cyccnt - w->exp_cyccnt[newest];
+
+    if ((gap == 0U) || (gap > OUT_AVG_MAX_GAP_US * ENCODER_DWT_TICKS_PER_US)) {
+      out_avg_reset();                                                          // разрыв или метка не новее последней
+    } else {
+      const int32_t step = out_avg_wrap(angle_udeg, w->angle_udeg[newest]);
+      int64_t residual = step;
+      int64_t limit = OUT_AVG_FIRST_STEP_UDEG;
+      if (w->count >= 2U) {
+        /* Прогноз шага по средней скорости окна: (newest - oldest) * gap / span. */
+        const int32_t span_angle = out_avg_wrap(w->angle_udeg[newest], w->angle_udeg[w->oldest]);
+        const uint32_t span_time = w->exp_cyccnt[newest] - w->exp_cyccnt[w->oldest];   // > 0
+        residual -= out_avg_div_round((int64_t)span_angle * (int64_t)gap, (int64_t)span_time);
+        limit = OUT_AVG_OUTLIER_UDEG;
+      }
+      if ((residual > limit) || (residual < -limit)) {
+        ++out_avg_rejected;
+        if (++w->outliers < OUT_AVG_MAX_OUTLIERS) {
+          return;                                                               // одиночный выброс: кадр не берём
+        }
+        out_avg_reset();                                                        // серия: реальный скачок угла
+      } else {
+        w->outliers = 0U;
+      }
+    }
+  }
+
+  /* Освободить место и выбросить устаревшие кадры (опора переносится за O(1)). */
+  while ((w->count != 0U) &&
+         ((w->count == OUT_AVG_N) ||
+          ((exp_cyccnt - w->exp_cyccnt[w->oldest]) > OUT_AVG_MAX_SPAN_US * ENCODER_DWT_TICKS_PER_US) ||
+          (out_avg_wrap(angle_udeg, w->angle_udeg[w->oldest]) > OUT_AVG_MAX_ANGLE_SPAN_UDEG) ||
+          (out_avg_wrap(angle_udeg, w->angle_udeg[w->oldest]) < -OUT_AVG_MAX_ANGLE_SPAN_UDEG))) {
+    out_avg_pop();
+  }
+
+  const uint32_t slot = (w->oldest + w->count) % OUT_AVG_N;
+  w->angle_udeg[slot] = angle_udeg;
+  w->exp_cyccnt[slot] = exp_cyccnt;
+  if (w->count != 0U) {
+    w->sum_angle += out_avg_wrap(angle_udeg, w->angle_udeg[w->oldest]);
+    w->sum_time += exp_cyccnt - w->exp_cyccnt[w->oldest];
+  }
+  ++w->count;
+}
+
+/**
+  * @brief  Опубликовать снимок текущего кадра: среднее окна с меткой его центра
+  *         тяжести или, если окно пусто/устарело, недостоверный кадр.
+  * @param  frame_exp_cyccnt метка середины экспозиции текущего кадра (DWT)
+  */
+static void out_avg_publish(uint32_t frame_exp_cyccnt)
+{
+  out_avg_window_t *w = &out_avg;
+
+  if (w->count != 0U) {
+    const uint32_t newest = (w->oldest + w->count - 1U) % OUT_AVG_N;
+    if ((frame_exp_cyccnt - w->exp_cyccnt[newest]) > OUT_AVG_MAX_GAP_US * ENCODER_DWT_TICKS_PER_US) {
+      out_avg_reset();                                                          // нет новых кадров: угол устарел
+    }
+  }
+  if (w->count == 0U) {
+    snapshot_publish_timed(cur_ang_E, (uint16_t)sector, 1U, encoder_state, frame_exp_cyccnt);
+    return;
+  }
+
+  const int64_t n = (int64_t)w->count;
+  int64_t angle = (int64_t)w->angle_udeg[w->oldest] + out_avg_div_round(w->sum_angle, n);
+  if (angle < 0) {
+    angle += OUT_AVG_FULL_TURN_UDEG;
+  } else if (angle >= OUT_AVG_FULL_TURN_UDEG) {
+    angle -= OUT_AVG_FULL_TURN_UDEG;
+  }
+  out_avg_angle_udeg = (uint32_t)angle;
+  out_avg_exp_cyccnt = w->exp_cyccnt[w->oldest] +
+                       (uint32_t)((w->sum_time + (uint64_t)(w->count / 2U)) / (uint64_t)w->count);
+  snapshot_publish_udeg_timed(out_avg_angle_udeg, (uint16_t)sector, 0U, encoder_state,
+                              out_avg_exp_cyccnt);
+}
     
 
 
@@ -3419,8 +3633,8 @@ void init_vars() {
   *   MX_*_Init (периферия) -> init_vars (калибровки из EEPROM) ->
   *   включение счётчика тактов DWT -> __enable_irq().
   *
-  * Угол обновляется в cur_ang_E только если errorflag == 0; иначе наружу
-  * продолжает отдаваться последнее достоверное значение.
+  * Угол обновляется в cur_ang_E только если errorflag == 0. В снимок SNAP
+  * публикуется скользящее среднее принятых кадров (out_avg_publish()).
   *
   * @retval int (не возвращается)
   */
@@ -3500,6 +3714,7 @@ int main(void)
         find_avg();
         encoder_calibration_step();
         cur_ang_E = cur_ang_X;
+        out_avg_push(snapshot_angle_deg_to_udeg(cur_ang_X), frame_exp_cyccnt);
 
         if (++optical_sequence == 0U) {
           optical_sequence = 1U;
@@ -3560,10 +3775,11 @@ int main(void)
       }
 
 
-      /* Публикуем кадр с точной меткой середины экспозиции DWT (216 МГц).
-         При errorflag!=0 сохранённый старый угол НЕ считается валидным SNAP. */
-      snapshot_publish_timed(cur_ang_E, (uint16_t)sector, errorflag,
-                             encoder_state, frame_exp_cyccnt);
+      /* Публикуем скользящее среднее OUT_AVG_N принятых кадров с меткой центра
+         тяжести их середин экспозиции DWT (216 МГц), см. out_avg_push(). Пока окно
+         свежее, отбракованный текущий кадр снимок не портит; без принятых кадров
+         дольше OUT_AVG_MAX_GAP_US снимок недостоверен. */
+      out_avg_publish(frame_exp_cyccnt);
       dac_ctrl();                                                               // DAC ctrl
 
       SCB_InvalidateDCache_by_Addr((uint32_t *)aADCxConvertedData,((2+31)/32)*32);
