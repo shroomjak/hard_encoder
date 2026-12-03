@@ -38,16 +38,27 @@
 #define PC_SYNC_MAX_AGE_US     2500
 #define PC_SYNC_MIN_DT_US      500LL
 #define PC_SYNC_MAX_DT_US      100000LL
-#define PC_SYNC_MAX_K 32U
+
+/* Оценка скорости для приведения к t_snap - MMA (EMA с alpha = 1/k) по k
+ * последним интервалам между экспозициями головки, k = 1..PC_SYNC_MAX_K:
+ *   omega_i    = round(dTheta_i * 2^16 / dt_i)   мкград/мкс в Q16.16;
+ *   omega_mean = omega_1, затем omega_mean += round((omega_i - omega_mean) / n),
+ *                n = min(i, k) (первые k интервалов - обычное среднее, дальше MMA);
+ *   поправка   = round(omega_mean * age_us / 2^16) мкград.
+ * k == 1 - точный расчёт round(dTheta * age_us / dt) без округления скорости.
+ * Запаздывание MMA - (k - 1) интервалов (у SMA того же k - (k - 1) / 2): при
+ * разгоне a ошибка приведения ~ a * dt * (k - 1/2) * age_us; при k = 8,
+ * dt = 10 мс, age_us = 130 мкс и a = 120 град/с^2 это ~4.2 угл. с
+ * (тест tests/host/run_pc_link_ema_test.sh). */
+#define PC_SYNC_MAX_K          32U
 
 typedef struct {
-    bool     valid;
+    bool     valid;            /* prev_* описывают предыдущую экспозицию */
     uint32_t prev_raw_udeg;
     int64_t  prev_exp_us;
-    int64_t omega_mean_q16;
-    uint32_t omega_count;
-    uint32_t omega_k;
-    bool init = false;
+    int64_t  omega_mean_q16;   /* Оценка скорости, мкград/мкс * 2^16 */
+    uint32_t omega_count;      /* Интервалов в оценке: 0 - скорости нет, 1..k */
+    uint32_t omega_k;          /* k, с которым накоплена оценка */
 } pc_head_sync_t;
 
 typedef struct {

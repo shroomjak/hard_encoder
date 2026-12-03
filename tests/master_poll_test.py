@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,10 @@ def extract_c_block(source: str, anchor: str) -> str:
 MAIN_SRC = (ROOT / "esp32_master/main/main.c").read_text(encoding="utf-8")
 CHOOSE_FN = extract_c_block(MAIN_SRC, "static uint32_t choose_poll_period_us(")
 POLL_FN = extract_c_block(MAIN_SRC, "static void poll_heads(")
+# poll_heads() передаёт в pc_sync_compensate_udeg() глобальную константу sync_k:
+# берём её объявление из прошивки, чтобы тест шёл с тем же k.
+SYNC_K_DECL = re.search(r"^(?:static\s+)?const\s+uint32_t\s+sync_k\s*=[^;]+;",
+                        MAIN_SRC, re.M).group()
 
 HARNESS_C = f"""
 #include <assert.h>
@@ -57,6 +62,7 @@ HARNESS_C = f"""
 
 #define DEFAULT_POLL_PERIOD_US 10000U
 
+{SYNC_K_DECL}
 static pc_head_sync_t sync_state[ENCODER_MAX_ID + 1U];
 static uint32_t attempted, dropped;
 

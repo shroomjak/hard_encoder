@@ -22,7 +22,9 @@
   *   find_datablock()   -> pix[9][2]            (выборка 9 бит кода между реперами)
   *   calc_sector()      -> data_byte, rem_sec   (декодирование номера сектора)
   *   err_corr()         -> sector, errorflag    (контроль и коррекция ошибок)
-  *   calc_ang()         -> cur_ang_X            (итоговый угол в градусах)
+  *   calc_ang()         -> cur_ang_X            (итоговый угол в градусах; пару
+  *                                               реперов вокруг offset выбирает
+  *                                               select_angle_pair())
   *   find_avg() -> encoder_calibration_step()   (диспетчер самокалибровки)
   *
   * ТЕРМИНЫ: ADC/АЦП, DAC/ЦАП, I2C, EEPROM, GPIO, DWT расшифрованы в комментариях
@@ -140,8 +142,33 @@
 
 /* Пиксель-"водораздел": если найденный репер правее CENTER_PIXEL, он считается
    ПРАВЫМ репером пары, иначе - ЛЕВЫМ. Нужно, чтобы однозначно достроить
-   положение второго репера как startpixel +/- SECTOR_SIZE.                   */
+   положение второго репера как startpixel +/- SECTOR_SIZE.
+   ВНИМАНИЕ: при окне поиска [STARTPIXEL_MIN, STARTPIXEL_MAX) = [6, 57) startpixel
+   не превышает 56 < CENTER_PIXEL, так что ветка "правый репер" не срабатывает:
+   КОДОВАЯ пара сменяется на краю окна (startpixel1 56 <-> 6, центр левого
+   репера s_l1 ~67 <-> ~17). Угол считается не обязательно по ней - пару для
+   угла выбирает select_angle_pair() относительно точки съёма offset.         */
 #define CENTER_PIXEL            60
+
+/* Соседний (третий) репер для select_angle_pair().
+   Максимум ищется в узком окне +-NEIGHBOR_SEARCH_PIX вокруг прогноза центра
+   2*s_l1 - s_l2 (или 2*s_l2 - s_l1), ограниченном пикселями [5, 122]: тогда
+   BR4_C (+-4 пикс. от максимума) читает только пиксели 1..126, которые заполняет
+   copy_data(). Ближайшие светлые биты кода отстоят от репера минимум на 2.5
+   битовые ячейки (> 8 пикс.) и в окно не попадают. Сам прогноз должен лежать в
+   [NEIGHBOR_CENTER_MIN, NEIGHBOR_CENTER_MAX] = [5, 123]; при offset = 64 нужны
+   центры ~13..16.5, а без откатов покрывается любой offset из ~57..71 (окно
+   offset_cal() - 56..72). Измеренный центр принимается, если отличается от
+   прогноза не более чем на NEIGHBOR_TOLERANCE_PIX (шаг реперов меняется от
+   сектора к сектору и по полю линейки на доли пикселя), а уровень максимума не
+   ниже половины max_data (защита от загрязнённого/отсутствующего репера).
+   Точность у края линейки (buf_k[0..5] не калибруется) почти не важна: вес
+   дальнего репера в угле равен |offset - общий репер| / ширина сектора, а
+   третий репер используется только в зоне шириной ~3.5 пикс. около смены пары. */
+#define NEIGHBOR_CENTER_MIN     5
+#define NEIGHBOR_CENTER_MAX     123
+#define NEIGHBOR_SEARCH_PIX     2
+#define NEIGHBOR_TOLERANCE_PIX  2.5f
 
 
 #ifndef M_PI_4
@@ -853,6 +880,22 @@ float l_angle2;
 float angle_dif2;
 float pix_dif2;
 float k_pix2;
+
+/* Угловая пара реперов (select_angle_pair()). Может отличаться от кодовой пары
+   startpixel1/startpixel2: точка съёма offset всегда лежит МЕЖДУ реперами
+   угловой пары, т.е. угол интерполируется и никогда не экстраполируется.
+   ang_pair_shift:  0 - кодовая пара (s_l1, s_l2), сектор sector;
+                   -1 - пара (s_l0, s_l1), сектор lsector (offset левее s_l1);
+                   +1 - пара (s_l2, s_l0), сектор rsector (offset правее s_l2).
+   s_l0 - субпиксельная координата соседнего (третьего) репера, если измерялся;
+   ang_s_left / ang_s_right - реперы, по которым посчитан угол текущего кадра;
+   ang_pair_fallbacks - кадры, где соседний репер измерить не удалось и угол
+   по-старому экстраполирован по кодовой паре (счётчик только для отладки).   */
+float s_l0;
+float ang_s_left;
+float ang_s_right;
+int8_t ang_pair_shift;
+uint32_t ang_pair_fallbacks;
 
 
 
@@ -1637,6 +1680,9 @@ void copy_data(void) {
   *
   * Затем по правилу CENTER_PIXEL достраивается второй репер пары:
   * startpixel1 (левый) и startpixel2 (правый) всегда отстоят на SECTOR_SIZE.
+  * Это КОДОВАЯ пара: между её реперами читаются 9 бит номера сектора. Пара
+  * сменяется на краю окна поиска (s_l1 ~67 <-> ~17), т.е. не там, где лежит
+  * offset; угловую пару, охватывающую offset, выбирает select_angle_pair().
   *
   * @param  none
   * @retval none
@@ -2131,18 +2177,156 @@ void err_corr(void)
 
 
 /**
+  * @brief  Субпиксельная координата СОСЕДНЕГО (третьего) репера.
+  *
+  * Нужна select_angle_pair(), когда точка съёма offset вышла за пределы кодовой
+  * пары. Центр соседнего репера прогнозируется по локальному шагу пары
+  * (expected = 2*s_l1 - s_l2 слева или 2*s_l2 - s_l1 справа) и уточняется тем же
+  * субпиксельным ядром BR4_C(), что и s_l1, s_l2 в mes_piks(). Отличие от
+  * mes_piks() только в окне поиска целого максимума: +-NEIGHBOR_SEARCH_PIX вокруг
+  * прогноза вместо [start+4, start+16), чтобы у края линейки в окно не попадали
+  * биты кода. buf_x2 заполняется так же: buf_x1[i] * buf_k[i].
+  *
+  * @param  expected прогноз центра репера, пикс.
+  * @param  position куда записать измеренный центр (только при успехе)
+  * @retval 1 - репер измерен и лежит не дальше NEIGHBOR_TOLERANCE_PIX от прогноза;
+  *         0 - прогноз вне [NEIGHBOR_CENTER_MIN, NEIGHBOR_CENTER_MAX], репер
+  *             слишком тёмный или не найден
+  */
+/*-----------------------------------------------------------------------------------*/
+static int measure_neighbor_fiducial(float expected, float *position)
+{
+  if (!(expected >= (float)NEIGHBOR_CENTER_MIN && expected <= (float)NEIGHBOR_CENTER_MAX)) {
+    return 0;
+  }
+  const int center = (int)(expected + 0.5f);
+  const int first = (center - NEIGHBOR_SEARCH_PIX < 5) ? 5 : (center - NEIGHBOR_SEARCH_PIX);
+  const int last = (center + NEIGHBOR_SEARCH_PIX > 122) ? 122 : (center + NEIGHBOR_SEARCH_PIX);
+  int peak = first;
+  float peak_level = 0.0f;
+
+  /* BR4_C читает +-3 пикселя вокруг максимума (+-4 во внешних попытках - их
+     он заполняет сам из buf_x1 * buf_k). */
+  for (int i = first - 3; i <= last + 3; ++i) {
+    const float value = buf_x1[i] * buf_k[i];
+    if (!(value >= 0.0f && value <= 65535.0f)) {
+      return 0;
+    }
+    buf_x2[i] = value;
+    if (i >= first && i <= last && value > peak_level) {
+      peak_level = value;
+      peak = i;
+    }
+  }
+  if (!(peak_level >= 0.5f * (float)max_data) || !(peak_level > 0.0f)) {
+    return 0;
+  }
+  const float measured = BR4_C(buf_x2, peak);
+  if (!(measured >= 0.0f) || fabsf(measured - expected) > NEIGHBOR_TOLERANCE_PIX) {
+    return 0;
+  }
+  *position = measured;
+  return 1;
+}
+
+
+
+
+/**
+  * @brief  Выбор пары реперов для угла: непрерывность при смене пары.
+  *
+  * ПРОБЛЕМА. Кодовая пара (s_l1, s_l2) сменяется на краю окна find_startpixel(),
+  * когда центр левого репера s_l1 ~67, т.е. на ~3 пикс. ПРАВЕЕ offset (64).
+  * В последних кадрах перед сменой точка съёма лежит левее s_l1, и угол
+  * ЭКСТРАПОЛИРУЕТСЯ за пределы сектора с масштабом k_pix этой пары; после смены
+  * тот же угол ИНТЕРПОЛИРУЕТСЯ по соседней паре. Расхождение пропорционально
+  * s_l1 - offset и складывается из дисторсии объектива, ошибок дальних реперов
+  * (у края линейки) и разной ширины соседних секторов: выходной угол скачет на
+  * единицы угловых секунд при каждой смене пары, а при дребезге выбора пары на
+  * краю окна - несколько раз подряд.
+  *
+  * РЕШЕНИЕ. Угол всегда считается по паре, ОХВАТЫВАЮЩЕЙ offset:
+  *   s_l1 <= offset <= s_l2 -> кодовая пара (s_l1, s_l2), сектор sector;
+  *   offset < s_l1          -> пара (s_l0, s_l1), сектор lsector, s_l0 слева;
+  *   offset > s_l2          -> пара (s_l2, s_l0), сектор rsector, s_l0 справа.
+  * Угловая пара сменяется ровно тогда, когда общий репер A проходит через
+  * offset, и в этой точке обе формулы calc_ang() дают одно и то же значение:
+  *   пара (A, B): ang_tab[k]   + (offset - s_A) * k_pix(A, B)               = ang_tab[k],
+  *   пара (C, A): ang_tab[k-1] + (offset - s_C) * dAng(k-1) / (s_A - s_C)   = ang_tab[k],
+  * а чувствительность к координатам дальних реперов B и C там равна нулю.
+  * Рядом с точкой смены пары расходятся лишь на (offset - s_A) * (разность их
+  * k_pix): при шуме s_A в сотые доли пикселя это сотые доли угловой секунды,
+  * поэтому дребезг выбора угловой пары на угол не влияет. Смена кодовой пары
+  * на краю окна тоже больше не видна: в этой зоне обе кодовые пары дают одну
+  * и ту же угловую пару (C, A) с сектором k-1.
+  *
+  * Третий репер измеряется только при s_l1 > offset или s_l2 < offset (при
+  * offset = 64 - около 3.5 пикс. хода из 51, т.е. ~7% кадров): ~11 умножений и
+  * один вызов BR4_C(), порядка 1 мкс на 216 МГц. Если его измерить не удалось
+  * (offset у края окна offset_cal(), загрязнение репера), угол считается по
+  * кодовой паре, как раньше, и увеличивается ang_pair_fallbacks.
+  *
+  * @param  pair_sector сектор угловой пары (индекс её левого репера в ang_tab)
+  * @param  left        субпиксельная координата левого репера угловой пары
+  * @param  right       субпиксельная координата правого репера угловой пары
+  * @retval ang_pair_shift: 0 - кодовая пара, -1 - сдвиг влево, +1 - вправо
+  */
+/*-----------------------------------------------------------------------------------*/
+static int select_angle_pair(int16_t *pair_sector, float *left, float *right)
+{
+  const float point = (float)offset;
+  float neighbor;
+
+  *pair_sector = sector;
+  *left = s_l1;
+  *right = s_l2;
+  ang_pair_shift = 0;
+
+  if (s_l1 > point) {
+    if (measure_neighbor_fiducial(2.0f * s_l1 - s_l2, &neighbor)) {
+      s_l0 = neighbor;
+      *pair_sector = lsector;
+      *left = neighbor;
+      *right = s_l1;
+      ang_pair_shift = -1;
+    } else {
+      ++ang_pair_fallbacks;
+    }
+  } else if (s_l2 < point) {
+    if (measure_neighbor_fiducial(2.0f * s_l2 - s_l1, &neighbor)) {
+      s_l0 = neighbor;
+      *pair_sector = rsector;
+      *left = s_l2;
+      *right = neighbor;
+      ang_pair_shift = 1;
+    } else {
+      ++ang_pair_fallbacks;
+    }
+  }
+  return ang_pair_shift;
+}
+
+
+
+
+/**
   * @brief  Шаг 7 конвейера: ВЫЧИСЛЕНИЕ УГЛА.
   *
-  * Дано: номер сектора sector, субпиксельные координаты его границ s_l1 (левая)
-  * и s_l2 (правая) на линейке, точка съёма offset, калибровочная таблица ang_tab.
+  * Дано: номер сектора sector и его соседи lsector/rsector (после err_corr()),
+  * субпиксельные координаты реперов кодовой пары s_l1 (левый) и s_l2 (правый),
+  * точка съёма offset, калибровочная таблица ang_tab.
   *
-  * Расчёт (линейная интерполяция внутри сектора):
-  *     ts_l2    = offset - s_l1            смещение точки съёма от левой границы, пикс.
-  *     ts_l1    = offset - s_l2            то же от правой границы, пикс.
-  *     pix_dif  = ts_l2 - ts_l1 = s_l2 - s_l1      ширина сектора, пикс.
-  *     angle_dif= ang_tab[rsector] - ang_tab[sector]  (+360, если перешли через 0)
+  * Сначала select_angle_pair() выбирает УГЛОВУЮ пару (left, right) с сектором
+  * pair_sector так, чтобы offset лежал между её реперами (обычно это та же
+  * кодовая пара; у края сектора - пара с соседним репером s_l0).
+  *
+  * Расчёт (линейная интерполяция внутри сектора угловой пары):
+  *     ts_l2    = offset - left            смещение точки съёма от левого репера, пикс.
+  *     ts_l1    = offset - right           то же от правого репера, пикс.
+  *     pix_dif  = ts_l2 - ts_l1 = right - left     ширина сектора, пикс.
+  *     angle_dif= ang_tab[pair_sector+1] - ang_tab[pair_sector]  (+360 через 0)
   *     k_pix    = angle_dif / pix_dif      МАСШТАБ, град/пиксель (свой для сектора!)
-  *     t_l1     = ang_tab[sector] + ts_l2 * k_pix
+  *     t_l1     = ang_tab[pair_sector] + ts_l2 * k_pix
   *     t_l      = 360 - t_l1               разворот направления отсчёта
   *     cur_ang  = t_l, приведённое к [0, 360)
   *
@@ -2150,33 +2334,44 @@ void err_corr(void)
   * конкретного сектора и реальных углов его границ. Поэтому ошибки нанесения
   * шкалы (до +-90 угл.сек) уходят в ang_tab и компенсируются.
   *
+  * cur_sector и pix_dif относятся к угловой паре. В стробе angtab_cal()
+  * (s_l1 ~ offset - 25.5) offset лежит внутри кодовой пары, поэтому там угловая
+  * пара совпадает с кодовой и калибровка ang_tab измеряет прежнюю величину
+  * s_l2 - s_l1.
+  *
   * Результат: cur_ang_X - "сырой" угол текущего кадра. Наружу отдаётся cur_ang_E,
   * который обновляется из cur_ang_X в main() только при errorflag == 0.
   *
   * @param  none
-  * @retval none
+  * @retval 1 - угол вычислен, 0 - кадр отбракован
   */
 /*-----------------------------------------------------------------------------------*/
 static int calc_ang(void) {
 
-//  -      
+  int16_t pair_sector;
+  float pair_left;
+  float pair_right;
 
-
-  if ((unsigned)sector >= BIT_TAB_SIZE || (unsigned)rsector >= BIT_TAB_SIZE) {
+  if ((unsigned)sector >= BIT_TAB_SIZE || (unsigned)lsector >= BIT_TAB_SIZE ||
+      (unsigned)rsector >= BIT_TAB_SIZE) {
     return 0;
   }
-  cur_sector=sector;
+  (void)select_angle_pair(&pair_sector, &pair_left, &pair_right);
+  const int16_t pair_rsector = (pair_sector == BIT_TAB_SIZE - 1) ? 0 : (int16_t)(pair_sector + 1);
+  cur_sector=pair_sector;
+  ang_s_left=pair_left;
+  ang_s_right=pair_right;
 
 
-    ts_l2=-(s_l1-offset);
-    ts_l1=-(s_l2-offset);
+    ts_l2=-(pair_left-offset);
+    ts_l1=-(pair_right-offset);
     pix_dif=ts_l2-ts_l1;
     /* Reject coincident optical edges before interpolation. */
     if (!isfinite(pix_dif) || fabsf(pix_dif) < 0.25f) {
       return 0;
     }
-    r_angle=ang_tab[rsector];
-    l_angle=ang_tab[sector];
+    r_angle=ang_tab[pair_rsector];
+    l_angle=ang_tab[pair_sector];
     angle_dif=r_angle-l_angle;
     if (angle_dif<0) angle_dif+=360;
     k_pix=angle_dif/pix_dif;
