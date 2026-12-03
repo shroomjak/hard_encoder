@@ -45,6 +45,8 @@ static const struct {
     {0x12, 0x30, 0x40, "ang_tab pass 2: REVERSE rotation, 5..20 rpm"},
 };
 
+unsigned num_steps = sizeof steps / sizeof steps[0];
+
 /* Разбираем цифры вручную: запрет знаков/hex и проверка границы после каждой
  * цифры исключают переполнение даже при очень длинном ошибочном числе.
  * seen не позволяет одному ID дважды попасть в последовательность калибровки. */
@@ -129,9 +131,9 @@ static void abort_calibration(workflow_t *w, const char *reason)
 static void confirm_step(workflow_t *w)
 {
     w->state = WF_CONFIRM;
-    message(w, "CALIB head %u/%u id=%u step %u/4: %s. Type next to confirm, stop to cancel.",
+    message(w, "CALIB head %u/%u id=%u step %u/%u: %s. Type next to confirm, stop to cancel.",
             (unsigned)w->head + 1, (unsigned)w->count, w->ids[w->head],
-            (unsigned)w->step + 1, steps[w->step].instruction);
+            (unsigned)w->step + 1, num_steps, steps[w->step].instruction);
 }
 
 /* Нулевой state соответствует WF_IDLE. seq сохраняется при смене режимов,
@@ -280,9 +282,9 @@ void workflow_tick(workflow_t *w)
         /* Код done может появиться раньше завершения передачи I2C.
          * Ждём оба условия; EEPROM_READY не заменяет проверку CRC после reboot. */
         if (r[0] != steps[w->step].done || r[1] != 1) return;
-        if (++w->step == sizeof steps / sizeof steps[0]) {
+        if (++w->step == num_steps) {
             if (!stop_head(w)) { w->state = WF_IDLE; return; }
-            message(w, "CALIB id=%u COMPLETE (4 stages, EEPROM transfer complete)", w->ids[w->head]);
+            message(w, "CALIB id=%u COMPLETE (%u stages, EEPROM transfer complete)", w->ids[w->head], num_steps);
             if (++w->head == w->count) {
                 message(w, "CALIB list complete. Verify EEPROM CRC after head reboot via SWD.");
                 w->state = WF_IDLE;
