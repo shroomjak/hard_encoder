@@ -3678,7 +3678,7 @@ int main(void)
   cycles_max=0;
   
   agc_test_disable = 1U;
-  backlight_width_ticks = 2000;
+  backlight_width_ticks = 1500;
   // Infinite loop
   while (1)
   {
