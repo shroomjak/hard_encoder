@@ -70,6 +70,15 @@ esp32_motor/dependencies.lock
 
 # EWARM build output
 EWARM/*
-EWARM/*
 
+# Diagnostics
 diagnostics/test_*
+
+# python
+.venv/
+.vscode/
+
+taos.ioc
+uv.lock
+.mxproject
+.python-version

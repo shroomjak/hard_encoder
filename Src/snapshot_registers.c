@@ -29,7 +29,7 @@
 #endif
 
 typedef struct {
-    float angle_deg;
+    uint32_t angle_udeg; /* мкград, переведён при публикации (вне прерываний) */
     uint32_t sample;
     uint32_t time_raw; /* exp_cyccnt (при has_cyccnt=1) либо tick_ms (при has_cyccnt=0) */
     uint16_t sector;
@@ -79,17 +79,21 @@ static uint32_t angle_deg_to_udeg(float angle_deg)
     return (udeg >= 360000000ULL) ? 0U : (uint32_t)udeg;
 }
 
-static void publish_internal(float angle_deg, uint16_t sector, uint8_t error,
-                             uint8_t encoder_state, uint32_t time_raw,
+uint32_t snapshot_angle_deg_to_udeg(float angle_deg)
+{
+    return angle_deg_to_udeg(angle_deg);
+}
+
+static void publish_internal(uint32_t angle_udeg, uint8_t angle_ok, uint16_t sector,
+                             uint8_t error, uint8_t encoder_state, uint32_t time_raw,
                              uint8_t has_cyccnt)
 {
     uint8_t next = (uint8_t)(latest_idx ^ 1U);
     frame_t *dst = &latest_slots[next];
 
     sample_counter++;
-    dst->valid = (uint8_t)(!error && sector < 144U &&
-                           (angle_deg >= 0.0f) && (angle_deg < 360.0f));
-    dst->angle_deg = angle_deg;
+    dst->valid = (uint8_t)(!error && sector < 144U && angle_ok);
+    dst->angle_udeg = angle_udeg;
     dst->sector = sector;
     dst->error = error;
     dst->encoder_state = encoder_state;
@@ -101,16 +105,31 @@ static void publish_internal(float angle_deg, uint16_t sector, uint8_t error,
     latest_idx = next;
 }
 
+static void publish_float(float angle_deg, uint16_t sector, uint8_t error,
+                          uint8_t encoder_state, uint32_t time_raw, uint8_t has_cyccnt)
+{
+    const uint8_t angle_ok = (uint8_t)((angle_deg >= 0.0f) && (angle_deg < 360.0f));
+    publish_internal(angle_ok ? angle_deg_to_udeg(angle_deg) : 0U, angle_ok,
+                     sector, error, encoder_state, time_raw, has_cyccnt);
+}
+
 void snapshot_publish(float angle_deg, uint16_t sector, uint8_t error,
                       uint8_t encoder_state, uint32_t tick_ms)
 {
-    publish_internal(angle_deg, sector, error, encoder_state, tick_ms, 0U);
+    publish_float(angle_deg, sector, error, encoder_state, tick_ms, 0U);
 }
 
 void snapshot_publish_timed(float angle_deg, uint16_t sector, uint8_t error,
                             uint8_t encoder_state, uint32_t exp_cyccnt)
 {
-    publish_internal(angle_deg, sector, error, encoder_state, exp_cyccnt, 1U);
+    publish_float(angle_deg, sector, error, encoder_state, exp_cyccnt, 1U);
+}
+
+void snapshot_publish_udeg_timed(uint32_t angle_udeg, uint16_t sector, uint8_t error,
+                                 uint8_t encoder_state, uint32_t exp_cyccnt)
+{
+    publish_internal(angle_udeg, (uint8_t)(angle_udeg < 360000000U), sector, error,
+                     encoder_state, exp_cyccnt, 1U);
 }
 
 void snapshot_set_rx_cyccnt(uint32_t rx_cyccnt)
@@ -135,7 +154,7 @@ void snapshot_latch_timed(uint16_t seq, uint32_t snap_rx_cyccnt, uint32_t ticks_
     frozen_ready = (uint8_t)(frozen.valid && frozen.sample != 0U);
 
     if (frozen_ready) {
-        frozen_angle_udeg = angle_deg_to_udeg(frozen.angle_deg);
+        frozen_angle_udeg = frozen.angle_udeg;
     }
 
     if (frozen.has_cyccnt && ticks_per_us > 0U) {

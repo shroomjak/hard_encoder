@@ -22,7 +22,9 @@
   *   find_datablock()   -> pix[9][2]            (выборка 9 бит кода между реперами)
   *   calc_sector()      -> data_byte, rem_sec   (декодирование номера сектора)
   *   err_corr()         -> sector, errorflag    (контроль и коррекция ошибок)
-  *   calc_ang()         -> cur_ang_X            (итоговый угол в градусах)
+  *   calc_ang()         -> cur_ang_X            (итоговый угол в градусах; пару
+  *                                               реперов вокруг offset выбирает
+  *                                               select_angle_pair())
   *   find_avg() -> encoder_calibration_step()   (диспетчер самокалибровки)
   *
   * ТЕРМИНЫ: ADC/АЦП, DAC/ЦАП, I2C, EEPROM, GPIO, DWT расшифрованы в комментариях
@@ -50,6 +52,7 @@
 #include "mb.h"
 #include "modbus_board.h"
 #include "snapshot_registers.h"
+#include "encoder_protocol.h"
 #include "encoder_calibration.h"
 #include "math.h"
 #include "arm_math.h"
@@ -140,8 +143,33 @@
 
 /* Пиксель-"водораздел": если найденный репер правее CENTER_PIXEL, он считается
    ПРАВЫМ репером пары, иначе - ЛЕВЫМ. Нужно, чтобы однозначно достроить
-   положение второго репера как startpixel +/- SECTOR_SIZE.                   */
+   положение второго репера как startpixel +/- SECTOR_SIZE.
+   ВНИМАНИЕ: при окне поиска [STARTPIXEL_MIN, STARTPIXEL_MAX) = [6, 57) startpixel
+   не превышает 56 < CENTER_PIXEL, так что ветка "правый репер" не срабатывает:
+   КОДОВАЯ пара сменяется на краю окна (startpixel1 56 <-> 6, центр левого
+   репера s_l1 ~67 <-> ~17). Угол считается не обязательно по ней - пару для
+   угла выбирает select_angle_pair() относительно точки съёма offset.         */
 #define CENTER_PIXEL            60
+
+/* Соседний (третий) репер для select_angle_pair().
+   Максимум ищется в узком окне +-NEIGHBOR_SEARCH_PIX вокруг прогноза центра
+   2*s_l1 - s_l2 (или 2*s_l2 - s_l1), ограниченном пикселями [5, 122]: тогда
+   BR4_C (+-4 пикс. от максимума) читает только пиксели 1..126, которые заполняет
+   copy_data(). Ближайшие светлые биты кода отстоят от репера минимум на 2.5
+   битовые ячейки (> 8 пикс.) и в окно не попадают. Сам прогноз должен лежать в
+   [NEIGHBOR_CENTER_MIN, NEIGHBOR_CENTER_MAX] = [5, 123]; при offset = 64 нужны
+   центры ~13..16.5, а без откатов покрывается любой offset из ~57..71 (окно
+   offset_cal() - 56..72). Измеренный центр принимается, если отличается от
+   прогноза не более чем на NEIGHBOR_TOLERANCE_PIX (шаг реперов меняется от
+   сектора к сектору и по полю линейки на доли пикселя), а уровень максимума не
+   ниже половины max_data (защита от загрязнённого/отсутствующего репера).
+   Точность у края линейки (buf_k[0..5] не калибруется) почти не важна: вес
+   дальнего репера в угле равен |offset - общий репер| / ширина сектора, а
+   третий репер используется только в зоне шириной ~3.5 пикс. около смены пары. */
+#define NEIGHBOR_CENTER_MIN     5
+#define NEIGHBOR_CENTER_MAX     123
+#define NEIGHBOR_SEARCH_PIX     2
+#define NEIGHBOR_TOLERANCE_PIX  2.5f
 
 
 #ifndef M_PI_4
@@ -853,6 +881,22 @@ float l_angle2;
 float angle_dif2;
 float pix_dif2;
 float k_pix2;
+
+/* Угловая пара реперов (select_angle_pair()). Может отличаться от кодовой пары
+   startpixel1/startpixel2: точка съёма offset всегда лежит МЕЖДУ реперами
+   угловой пары, т.е. угол интерполируется и никогда не экстраполируется.
+   ang_pair_shift:  0 - кодовая пара (s_l1, s_l2), сектор sector;
+                   -1 - пара (s_l0, s_l1), сектор lsector (offset левее s_l1);
+                   +1 - пара (s_l2, s_l0), сектор rsector (offset правее s_l2).
+   s_l0 - субпиксельная координата соседнего (третьего) репера, если измерялся;
+   ang_s_left / ang_s_right - реперы, по которым посчитан угол текущего кадра;
+   ang_pair_fallbacks - кадры, где соседний репер измерить не удалось и угол
+   по-старому экстраполирован по кодовой паре (счётчик только для отладки).   */
+float s_l0;
+float ang_s_left;
+float ang_s_right;
+int8_t ang_pair_shift;
+uint32_t ang_pair_fallbacks;
 
 
 
@@ -1637,6 +1681,9 @@ void copy_data(void) {
   *
   * Затем по правилу CENTER_PIXEL достраивается второй репер пары:
   * startpixel1 (левый) и startpixel2 (правый) всегда отстоят на SECTOR_SIZE.
+  * Это КОДОВАЯ пара: между её реперами читаются 9 бит номера сектора. Пара
+  * сменяется на краю окна поиска (s_l1 ~67 <-> ~17), т.е. не там, где лежит
+  * offset; угловую пару, охватывающую offset, выбирает select_angle_pair().
   *
   * @param  none
   * @retval none
@@ -2131,18 +2178,156 @@ void err_corr(void)
 
 
 /**
+  * @brief  Субпиксельная координата СОСЕДНЕГО (третьего) репера.
+  *
+  * Нужна select_angle_pair(), когда точка съёма offset вышла за пределы кодовой
+  * пары. Центр соседнего репера прогнозируется по локальному шагу пары
+  * (expected = 2*s_l1 - s_l2 слева или 2*s_l2 - s_l1 справа) и уточняется тем же
+  * субпиксельным ядром BR4_C(), что и s_l1, s_l2 в mes_piks(). Отличие от
+  * mes_piks() только в окне поиска целого максимума: +-NEIGHBOR_SEARCH_PIX вокруг
+  * прогноза вместо [start+4, start+16), чтобы у края линейки в окно не попадали
+  * биты кода. buf_x2 заполняется так же: buf_x1[i] * buf_k[i].
+  *
+  * @param  expected прогноз центра репера, пикс.
+  * @param  position куда записать измеренный центр (только при успехе)
+  * @retval 1 - репер измерен и лежит не дальше NEIGHBOR_TOLERANCE_PIX от прогноза;
+  *         0 - прогноз вне [NEIGHBOR_CENTER_MIN, NEIGHBOR_CENTER_MAX], репер
+  *             слишком тёмный или не найден
+  */
+/*-----------------------------------------------------------------------------------*/
+static int measure_neighbor_fiducial(float expected, float *position)
+{
+  if (!(expected >= (float)NEIGHBOR_CENTER_MIN && expected <= (float)NEIGHBOR_CENTER_MAX)) {
+    return 0;
+  }
+  const int center = (int)(expected + 0.5f);
+  const int first = (center - NEIGHBOR_SEARCH_PIX < 5) ? 5 : (center - NEIGHBOR_SEARCH_PIX);
+  const int last = (center + NEIGHBOR_SEARCH_PIX > 122) ? 122 : (center + NEIGHBOR_SEARCH_PIX);
+  int peak = first;
+  float peak_level = 0.0f;
+
+  /* BR4_C читает +-3 пикселя вокруг максимума (+-4 во внешних попытках - их
+     он заполняет сам из buf_x1 * buf_k). */
+  for (int i = first - 3; i <= last + 3; ++i) {
+    const float value = buf_x1[i] * buf_k[i];
+    if (!(value >= 0.0f && value <= 65535.0f)) {
+      return 0;
+    }
+    buf_x2[i] = value;
+    if (i >= first && i <= last && value > peak_level) {
+      peak_level = value;
+      peak = i;
+    }
+  }
+  if (!(peak_level >= 0.5f * (float)max_data) || !(peak_level > 0.0f)) {
+    return 0;
+  }
+  const float measured = BR4_C(buf_x2, peak);
+  if (!(measured >= 0.0f) || fabsf(measured - expected) > NEIGHBOR_TOLERANCE_PIX) {
+    return 0;
+  }
+  *position = measured;
+  return 1;
+}
+
+
+
+
+/**
+  * @brief  Выбор пары реперов для угла: непрерывность при смене пары.
+  *
+  * ПРОБЛЕМА. Кодовая пара (s_l1, s_l2) сменяется на краю окна find_startpixel(),
+  * когда центр левого репера s_l1 ~67, т.е. на ~3 пикс. ПРАВЕЕ offset (64).
+  * В последних кадрах перед сменой точка съёма лежит левее s_l1, и угол
+  * ЭКСТРАПОЛИРУЕТСЯ за пределы сектора с масштабом k_pix этой пары; после смены
+  * тот же угол ИНТЕРПОЛИРУЕТСЯ по соседней паре. Расхождение пропорционально
+  * s_l1 - offset и складывается из дисторсии объектива, ошибок дальних реперов
+  * (у края линейки) и разной ширины соседних секторов: выходной угол скачет на
+  * единицы угловых секунд при каждой смене пары, а при дребезге выбора пары на
+  * краю окна - несколько раз подряд.
+  *
+  * РЕШЕНИЕ. Угол всегда считается по паре, ОХВАТЫВАЮЩЕЙ offset:
+  *   s_l1 <= offset <= s_l2 -> кодовая пара (s_l1, s_l2), сектор sector;
+  *   offset < s_l1          -> пара (s_l0, s_l1), сектор lsector, s_l0 слева;
+  *   offset > s_l2          -> пара (s_l2, s_l0), сектор rsector, s_l0 справа.
+  * Угловая пара сменяется ровно тогда, когда общий репер A проходит через
+  * offset, и в этой точке обе формулы calc_ang() дают одно и то же значение:
+  *   пара (A, B): ang_tab[k]   + (offset - s_A) * k_pix(A, B)               = ang_tab[k],
+  *   пара (C, A): ang_tab[k-1] + (offset - s_C) * dAng(k-1) / (s_A - s_C)   = ang_tab[k],
+  * а чувствительность к координатам дальних реперов B и C там равна нулю.
+  * Рядом с точкой смены пары расходятся лишь на (offset - s_A) * (разность их
+  * k_pix): при шуме s_A в сотые доли пикселя это сотые доли угловой секунды,
+  * поэтому дребезг выбора угловой пары на угол не влияет. Смена кодовой пары
+  * на краю окна тоже больше не видна: в этой зоне обе кодовые пары дают одну
+  * и ту же угловую пару (C, A) с сектором k-1.
+  *
+  * Третий репер измеряется только при s_l1 > offset или s_l2 < offset (при
+  * offset = 64 - около 3.5 пикс. хода из 51, т.е. ~7% кадров): ~11 умножений и
+  * один вызов BR4_C(), порядка 1 мкс на 216 МГц. Если его измерить не удалось
+  * (offset у края окна offset_cal(), загрязнение репера), угол считается по
+  * кодовой паре, как раньше, и увеличивается ang_pair_fallbacks.
+  *
+  * @param  pair_sector сектор угловой пары (индекс её левого репера в ang_tab)
+  * @param  left        субпиксельная координата левого репера угловой пары
+  * @param  right       субпиксельная координата правого репера угловой пары
+  * @retval ang_pair_shift: 0 - кодовая пара, -1 - сдвиг влево, +1 - вправо
+  */
+/*-----------------------------------------------------------------------------------*/
+static int select_angle_pair(int16_t *pair_sector, float *left, float *right)
+{
+  const float point = (float)offset;
+  float neighbor;
+
+  *pair_sector = sector;
+  *left = s_l1;
+  *right = s_l2;
+  ang_pair_shift = 0;
+
+  if (s_l1 > point) {
+    if (measure_neighbor_fiducial(2.0f * s_l1 - s_l2, &neighbor)) {
+      s_l0 = neighbor;
+      *pair_sector = lsector;
+      *left = neighbor;
+      *right = s_l1;
+      ang_pair_shift = -1;
+    } else {
+      ++ang_pair_fallbacks;
+    }
+  } else if (s_l2 < point) {
+    if (measure_neighbor_fiducial(2.0f * s_l2 - s_l1, &neighbor)) {
+      s_l0 = neighbor;
+      *pair_sector = rsector;
+      *left = s_l2;
+      *right = neighbor;
+      ang_pair_shift = 1;
+    } else {
+      ++ang_pair_fallbacks;
+    }
+  }
+  return ang_pair_shift;
+}
+
+
+
+
+/**
   * @brief  Шаг 7 конвейера: ВЫЧИСЛЕНИЕ УГЛА.
   *
-  * Дано: номер сектора sector, субпиксельные координаты его границ s_l1 (левая)
-  * и s_l2 (правая) на линейке, точка съёма offset, калибровочная таблица ang_tab.
+  * Дано: номер сектора sector и его соседи lsector/rsector (после err_corr()),
+  * субпиксельные координаты реперов кодовой пары s_l1 (левый) и s_l2 (правый),
+  * точка съёма offset, калибровочная таблица ang_tab.
   *
-  * Расчёт (линейная интерполяция внутри сектора):
-  *     ts_l2    = offset - s_l1            смещение точки съёма от левой границы, пикс.
-  *     ts_l1    = offset - s_l2            то же от правой границы, пикс.
-  *     pix_dif  = ts_l2 - ts_l1 = s_l2 - s_l1      ширина сектора, пикс.
-  *     angle_dif= ang_tab[rsector] - ang_tab[sector]  (+360, если перешли через 0)
+  * Сначала select_angle_pair() выбирает УГЛОВУЮ пару (left, right) с сектором
+  * pair_sector так, чтобы offset лежал между её реперами (обычно это та же
+  * кодовая пара; у края сектора - пара с соседним репером s_l0).
+  *
+  * Расчёт (линейная интерполяция внутри сектора угловой пары):
+  *     ts_l2    = offset - left            смещение точки съёма от левого репера, пикс.
+  *     ts_l1    = offset - right           то же от правого репера, пикс.
+  *     pix_dif  = ts_l2 - ts_l1 = right - left     ширина сектора, пикс.
+  *     angle_dif= ang_tab[pair_sector+1] - ang_tab[pair_sector]  (+360 через 0)
   *     k_pix    = angle_dif / pix_dif      МАСШТАБ, град/пиксель (свой для сектора!)
-  *     t_l1     = ang_tab[sector] + ts_l2 * k_pix
+  *     t_l1     = ang_tab[pair_sector] + ts_l2 * k_pix
   *     t_l      = 360 - t_l1               разворот направления отсчёта
   *     cur_ang  = t_l, приведённое к [0, 360)
   *
@@ -2150,33 +2335,44 @@ void err_corr(void)
   * конкретного сектора и реальных углов его границ. Поэтому ошибки нанесения
   * шкалы (до +-90 угл.сек) уходят в ang_tab и компенсируются.
   *
+  * cur_sector и pix_dif относятся к угловой паре. В стробе angtab_cal()
+  * (s_l1 ~ offset - 25.5) offset лежит внутри кодовой пары, поэтому там угловая
+  * пара совпадает с кодовой и калибровка ang_tab измеряет прежнюю величину
+  * s_l2 - s_l1.
+  *
   * Результат: cur_ang_X - "сырой" угол текущего кадра. Наружу отдаётся cur_ang_E,
   * который обновляется из cur_ang_X в main() только при errorflag == 0.
   *
   * @param  none
-  * @retval none
+  * @retval 1 - угол вычислен, 0 - кадр отбракован
   */
 /*-----------------------------------------------------------------------------------*/
 static int calc_ang(void) {
 
-//  -      
+  int16_t pair_sector;
+  float pair_left;
+  float pair_right;
 
-
-  if ((unsigned)sector >= BIT_TAB_SIZE || (unsigned)rsector >= BIT_TAB_SIZE) {
+  if ((unsigned)sector >= BIT_TAB_SIZE || (unsigned)lsector >= BIT_TAB_SIZE ||
+      (unsigned)rsector >= BIT_TAB_SIZE) {
     return 0;
   }
-  cur_sector=sector;
+  (void)select_angle_pair(&pair_sector, &pair_left, &pair_right);
+  const int16_t pair_rsector = (pair_sector == BIT_TAB_SIZE - 1) ? 0 : (int16_t)(pair_sector + 1);
+  cur_sector=pair_sector;
+  ang_s_left=pair_left;
+  ang_s_right=pair_right;
 
 
-    ts_l2=-(s_l1-offset);
-    ts_l1=-(s_l2-offset);
+    ts_l2=-(pair_left-offset);
+    ts_l1=-(pair_right-offset);
     pix_dif=ts_l2-ts_l1;
     /* Reject coincident optical edges before interpolation. */
     if (!isfinite(pix_dif) || fabsf(pix_dif) < 0.25f) {
       return 0;
     }
-    r_angle=ang_tab[rsector];
-    l_angle=ang_tab[sector];
+    r_angle=ang_tab[pair_rsector];
+    l_angle=ang_tab[pair_sector];
     angle_dif=r_angle-l_angle;
     if (angle_dif<0) angle_dif+=360;
     k_pix=angle_dif/pix_dif;
@@ -2496,6 +2692,219 @@ void find_avg() {
       
     }
 
+}
+
+
+
+
+/**
+  * @brief  СКОЛЬЗЯЩЕЕ СРЕДНЕЕ ВЫДАВАЕМОГО УГЛА (снимок SNAP для мастера).
+  *
+  * ЗАЧЕМ. Угол считается на каждом кадре (~9.7 кГц), а мастер опрашивает головку
+  * с частотой ~100 Гц: мгновенный угол одного кадра несёт весь шум кадра, а
+  * остальные ~99 кадров между опросами пропадают. Поэтому в снимок публикуется
+  * среднее по последним OUT_AVG_N принятым кадрам (идея та же, что в find_avg()):
+  * шум независимых кадров падает в sqrt(OUT_AVG_N) раз (в 10 раз при N = 100).
+  *
+  * МЕТКА ВРЕМЕНИ. При равномерном вращении среднее угла по окну равно углу в
+  * момент ЦЕНТРА ТЯЖЕСТИ окна, а не в момент последнего кадра: при N = 100 это на
+  * (N - 1) / 2 кадра ~ 5.1 мс раньше. Поэтому вместе со средним публикуется среднее
+  * меток середины экспозиции кадров окна - от него головка считает age_us при SNAP
+  * (~5.1..5.4 мс вместо ~0.02..0.23 мс), и мастер (pc_sync_compensate_udeg)
+  * приводит угол к моменту SNAP. С меткой последнего кадра угол отставал бы на
+  * omega * 5.1 мс (0.6 град при 120 град/с).
+  *
+  * ТОЧНОСТЬ. Сумма 100 углов во float, как в find_avg(), теряет единицы угловых
+  * секунд (шаг float около 36000 - 0.004 град) и ломается на переходе 0/360.
+  * Здесь углы кадров хранятся в мкград (uint32), а суммы - точные целые суммы
+  * смещений от самого старого кадра окна (out_avg_wrap() учитывает переход
+  * 0/360); при сдвиге окна опора переносится за O(1), ошибка не накапливается.
+  *
+  * ЗАЩИТА.
+  *   - разрыв: между принятыми кадрами (или после последнего из них) прошло
+  *     больше OUT_AVG_MAX_GAP_US - окно сбрасывается, без новых кадров снимок
+  *     недостоверен (error = 1);
+  *   - кадры старше OUT_AVG_MAX_SPAN_US от свежего и размах окна больше
+  *     OUT_AVG_MAX_ANGLE_SPAN_UDEG (очень высокая скорость) выбрасываются;
+  *   - грубый выброс: неверно прочитанный сектор даёт ошибку 2.5 град, а среднее
+  *     размазало бы её на всё окно (0.025 град = 90 угл. с на 10 мс). Поэтому кадр,
+  *     отклонившийся от прогноза по средней скорости окна больше чем на
+  *     OUT_AVG_OUTLIER_UDEG (при одном кадре в окне - шаг больше
+  *     OUT_AVG_FIRST_STEP_UDEG), в окно не берётся; OUT_AVG_MAX_OUTLIERS таких подряд -
+  *     это реальный скачок угла, и окно начинается заново.
+  * Отбракованный кадр (errorflag) окно не портит: снимок остаётся средним уже
+  * принятых кадров со своей меткой времени.
+  * OUT_AVG_N = 1 - выдача угла каждого кадра, как раньше (но без потерь float).
+  */
+/*-----------------------------------------------------------------------------------*/
+#define OUT_AVG_N                    100U        /* кадров в окне, ~10.3 мс */
+#define OUT_AVG_MAX_GAP_US           2000U       /* ~20 кадров без принятого угла */
+#define OUT_AVG_MAX_SPAN_US          15000U      /* окно не длиннее 15 мс */
+#define OUT_AVG_MAX_ANGLE_SPAN_UDEG  90000000    /* развёртка 0/360 однозначна */
+#define OUT_AVG_OUTLIER_UDEG         250000      /* 0.25 град от прогноза */
+#define OUT_AVG_FIRST_STEP_UDEG      2000000     /* 2 град: сектор 2.5 град отсекается */
+#define OUT_AVG_MAX_OUTLIERS         3U
+#define OUT_AVG_FULL_TURN_UDEG       360000000
+#define OUT_AVG_HALF_TURN_UDEG       180000000
+
+#if (OUT_AVG_N < 1U)
+#error "OUT_AVG_N must be >= 1"
+#endif
+
+typedef struct {
+  uint32_t angle_udeg[OUT_AVG_N];    /* угол кадра, мкград [0, 360e6) */
+  uint32_t exp_cyccnt[OUT_AVG_N];    /* середина экспозиции кадра, такты DWT */
+  int64_t  sum_angle;                /* SUM wrap(angle_i - angle[oldest]), мкград */
+  uint64_t sum_time;                 /* SUM (exp_i - exp[oldest]), такты DWT */
+  uint32_t oldest;                   /* индекс самого старого кадра = опора сумм */
+  uint32_t count;                    /* кадров в окне, 0..OUT_AVG_N */
+  uint32_t outliers;                 /* подряд отброшенных выбросов */
+} out_avg_window_t;
+
+static out_avg_window_t out_avg;
+uint32_t out_avg_angle_udeg;         /* последнее опубликованное среднее, мкград */
+uint32_t out_avg_exp_cyccnt;         /* его метка: центр тяжести меток экспозиции */
+uint32_t out_avg_resets;             /* отладка: сбросы непустого окна */
+uint32_t out_avg_rejected;           /* отладка: отброшенные выбросы */
+
+/* Разность углов a - b в мкград, приведённая к (-180, 180] град. */
+static int32_t out_avg_wrap(uint32_t a, uint32_t b)
+{
+  int32_t d = (int32_t)a - (int32_t)b;                                          // a, b < 360e6 < 2^31
+  if (d > OUT_AVG_HALF_TURN_UDEG) {
+    d -= OUT_AVG_FULL_TURN_UDEG;
+  } else if (d <= -OUT_AVG_HALF_TURN_UDEG) {
+    d += OUT_AVG_FULL_TURN_UDEG;
+  }
+  return d;
+}
+
+/* Деление с округлением к ближайшему (половина - от нуля), den > 0. */
+static int64_t out_avg_div_round(int64_t num, int64_t den)
+{
+  return (num >= 0) ? (num + den / 2) / den : (num - den / 2) / den;
+}
+
+static void out_avg_reset(void)
+{
+  if (out_avg.count != 0U) {
+    ++out_avg_resets;
+  }
+  out_avg.count = 0U;
+  out_avg.outliers = 0U;
+  out_avg.sum_angle = 0;
+  out_avg.sum_time = 0U;
+}
+
+/* Убрать самый старый кадр; опорой сумм становится следующий за ним. */
+static void out_avg_pop(void)
+{
+  out_avg_window_t *w = &out_avg;
+  const uint32_t prev = w->oldest;
+
+  w->oldest = (prev + 1U == OUT_AVG_N) ? 0U : (prev + 1U);
+  if (--w->count == 0U) {
+    w->sum_angle = 0;
+    w->sum_time = 0U;
+    return;
+  }
+  /* Вклад опорного кадра в суммы нулевой. При переносе опоры на следующий кадр
+     смещения всех оставшихся count кадров уменьшаются на одну и ту же величину. */
+  const int32_t d_angle = out_avg_wrap(w->angle_udeg[w->oldest], w->angle_udeg[prev]);
+  const uint32_t d_time = w->exp_cyccnt[w->oldest] - w->exp_cyccnt[prev];
+  w->sum_angle -= (int64_t)d_angle * (int64_t)w->count;
+  w->sum_time -= (uint64_t)d_time * (uint64_t)w->count;
+}
+
+/**
+  * @brief  Добавить в окно угол принятого кадра.
+  * @param  angle_udeg угол кадра, мкград [0, 360e6)
+  * @param  exp_cyccnt метка середины экспозиции кадра (DWT)
+  */
+static void out_avg_push(uint32_t angle_udeg, uint32_t exp_cyccnt)
+{
+  out_avg_window_t *w = &out_avg;
+
+  if (w->count != 0U) {
+    const uint32_t newest = (w->oldest + w->count - 1U) % OUT_AVG_N;
+    const uint32_t gap = exp_cyccnt - w->exp_cyccnt[newest];
+
+    if ((gap == 0U) || (gap > OUT_AVG_MAX_GAP_US * ENCODER_DWT_TICKS_PER_US)) {
+      out_avg_reset();                                                          // разрыв или метка не новее последней
+    } else {
+      const int32_t step = out_avg_wrap(angle_udeg, w->angle_udeg[newest]);
+      int64_t residual = step;
+      int64_t limit = OUT_AVG_FIRST_STEP_UDEG;
+      if (w->count >= 2U) {
+        /* Прогноз шага по средней скорости окна: (newest - oldest) * gap / span. */
+        const int32_t span_angle = out_avg_wrap(w->angle_udeg[newest], w->angle_udeg[w->oldest]);
+        const uint32_t span_time = w->exp_cyccnt[newest] - w->exp_cyccnt[w->oldest];   // > 0
+        residual -= out_avg_div_round((int64_t)span_angle * (int64_t)gap, (int64_t)span_time);
+        limit = OUT_AVG_OUTLIER_UDEG;
+      }
+      if ((residual > limit) || (residual < -limit)) {
+        ++out_avg_rejected;
+        if (++w->outliers < OUT_AVG_MAX_OUTLIERS) {
+          return;                                                               // одиночный выброс: кадр не берём
+        }
+        out_avg_reset();                                                        // серия: реальный скачок угла
+      } else {
+        w->outliers = 0U;
+      }
+    }
+  }
+
+  /* Освободить место и выбросить устаревшие кадры (опора переносится за O(1)). */
+  while ((w->count != 0U) &&
+         ((w->count == OUT_AVG_N) ||
+          ((exp_cyccnt - w->exp_cyccnt[w->oldest]) > OUT_AVG_MAX_SPAN_US * ENCODER_DWT_TICKS_PER_US) ||
+          (out_avg_wrap(angle_udeg, w->angle_udeg[w->oldest]) > OUT_AVG_MAX_ANGLE_SPAN_UDEG) ||
+          (out_avg_wrap(angle_udeg, w->angle_udeg[w->oldest]) < -OUT_AVG_MAX_ANGLE_SPAN_UDEG))) {
+    out_avg_pop();
+  }
+
+  const uint32_t slot = (w->oldest + w->count) % OUT_AVG_N;
+  w->angle_udeg[slot] = angle_udeg;
+  w->exp_cyccnt[slot] = exp_cyccnt;
+  if (w->count != 0U) {
+    w->sum_angle += out_avg_wrap(angle_udeg, w->angle_udeg[w->oldest]);
+    w->sum_time += exp_cyccnt - w->exp_cyccnt[w->oldest];
+  }
+  ++w->count;
+}
+
+/**
+  * @brief  Опубликовать снимок текущего кадра: среднее окна с меткой его центра
+  *         тяжести или, если окно пусто/устарело, недостоверный кадр.
+  * @param  frame_exp_cyccnt метка середины экспозиции текущего кадра (DWT)
+  */
+static void out_avg_publish(uint32_t frame_exp_cyccnt)
+{
+  out_avg_window_t *w = &out_avg;
+
+  if (w->count != 0U) {
+    const uint32_t newest = (w->oldest + w->count - 1U) % OUT_AVG_N;
+    if ((frame_exp_cyccnt - w->exp_cyccnt[newest]) > OUT_AVG_MAX_GAP_US * ENCODER_DWT_TICKS_PER_US) {
+      out_avg_reset();                                                          // нет новых кадров: угол устарел
+    }
+  }
+  if (w->count == 0U) {
+    snapshot_publish_timed(cur_ang_E, (uint16_t)sector, 1U, encoder_state, frame_exp_cyccnt);
+    return;
+  }
+
+  const int64_t n = (int64_t)w->count;
+  int64_t angle = (int64_t)w->angle_udeg[w->oldest] + out_avg_div_round(w->sum_angle, n);
+  if (angle < 0) {
+    angle += OUT_AVG_FULL_TURN_UDEG;
+  } else if (angle >= OUT_AVG_FULL_TURN_UDEG) {
+    angle -= OUT_AVG_FULL_TURN_UDEG;
+  }
+  out_avg_angle_udeg = (uint32_t)angle;
+  out_avg_exp_cyccnt = w->exp_cyccnt[w->oldest] +
+                       (uint32_t)((w->sum_time + (uint64_t)(w->count / 2U)) / (uint64_t)w->count);
+  snapshot_publish_udeg_timed(out_avg_angle_udeg, (uint16_t)sector, 0U, encoder_state,
+                              out_avg_exp_cyccnt);
 }
     
 
@@ -3224,8 +3633,8 @@ void init_vars() {
   *   MX_*_Init (периферия) -> init_vars (калибровки из EEPROM) ->
   *   включение счётчика тактов DWT -> __enable_irq().
   *
-  * Угол обновляется в cur_ang_E только если errorflag == 0; иначе наружу
-  * продолжает отдаваться последнее достоверное значение.
+  * Угол обновляется в cur_ang_E только если errorflag == 0. В снимок SNAP
+  * публикуется скользящее среднее принятых кадров (out_avg_publish()).
   *
   * @retval int (не возвращается)
   */
@@ -3269,7 +3678,7 @@ int main(void)
   cycles_max=0;
   
   agc_test_disable = 1U;
-  backlight_width_ticks = 2000;
+  backlight_width_ticks = 1500;
   // Infinite loop
   while (1)
   {
@@ -3305,6 +3714,7 @@ int main(void)
         find_avg();
         encoder_calibration_step();
         cur_ang_E = cur_ang_X;
+        out_avg_push(snapshot_angle_deg_to_udeg(cur_ang_X), frame_exp_cyccnt);
 
         if (++optical_sequence == 0U) {
           optical_sequence = 1U;
@@ -3365,10 +3775,11 @@ int main(void)
       }
 
 
-      /* Публикуем кадр с точной меткой середины экспозиции DWT (216 МГц).
-         При errorflag!=0 сохранённый старый угол НЕ считается валидным SNAP. */
-      snapshot_publish_timed(cur_ang_E, (uint16_t)sector, errorflag,
-                             encoder_state, frame_exp_cyccnt);
+      /* Публикуем скользящее среднее OUT_AVG_N принятых кадров с меткой центра
+         тяжести их середин экспозиции DWT (216 МГц), см. out_avg_push(). Пока окно
+         свежее, отбракованный текущий кадр снимок не портит; без принятых кадров
+         дольше OUT_AVG_MAX_GAP_US снимок недостоверен. */
+      out_avg_publish(frame_exp_cyccnt);
       dac_ctrl();                                                               // DAC ctrl
 
       SCB_InvalidateDCache_by_Addr((uint32_t *)aADCxConvertedData,((2+31)/32)*32);

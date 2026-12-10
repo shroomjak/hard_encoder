@@ -67,8 +67,13 @@ typedef struct {
     uint32_t  period_us; /* 0 = автоматический выбор (10 мс для 1..3 головок, 11 мс для 4) */
 } bus_msg_t;
 
-
-const uint32_t sync_k = 8U;
+/* Число интервалов k в MMA-оценке скорости для приведения углов к t_snap
+ * (pc_sync_compensate_udeg(), см. pc_link.h): 1 - точная двухточечная оценка
+ * по последнему интервалу; больше k - меньше шум поправки, но запаздывание
+ * (k - 1) интервалов опроса при разгоне/торможении. Головка выдаёт среднее
+ * ~100 кадров с age_us ~ 5.2 мс, так что ошибка от запаздывания ~ a * 10 мс *
+ * (k - 1/2) * 5.2 мс. */
+static const uint32_t sync_k = 8U;
 static const char *TAG = "encoder";
 static QueueHandle_t commands;
 static TaskHandle_t bus_task_handle;

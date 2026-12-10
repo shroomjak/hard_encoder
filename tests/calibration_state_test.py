@@ -63,6 +63,12 @@ def main():
         'eeprom_crc16_offset', 'eeprom_crc16_lasdac',
         'ang_tab_rdy', 'buf_k_rdy', 'offset_rdy', 'lasdac_rdy',
     ])
+    # Диагностика субпиксельной оценки, которую пишут mes_piks()/BR4_C().
+    globals_ += '\n' + '\n'.join([
+        re.search(r'typedef struct \{[^}]*\} optical_peak_diag;', source).group(),
+        declaration(source, 'optical_peak'),
+        declaration(source, 'br4_neighbor_recoveries'),
+    ])
     variables = source[source.index('int pix_dif_num_avg='):source.index('unsigned char encoder_state=')]
     br4_pixels = source[source.index('float ampl;'):source.index('float r_angle;')]
     crc_table = re.search(r'static\s+unsigned int crc_16_table\[16\].*?;', source, re.S).group()
