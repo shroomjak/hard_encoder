@@ -19,11 +19,16 @@ void pc_sync_reset_all(pc_head_sync_t state[ENCODER_MAX_ID + 1])
     }
 }
 
+/* Сбросить оценку скорости: следующий валидный интервал начнёт её заново. */
 static void pc_sync_clear_window(pc_head_sync_t *st)
 {
-    st->st->omega_mean_q16 = 0;
+    st->omega_mean_q16 = 0;
+    st->omega_count = 0U;
 }
 
+/* Деление с округлением к ближайшему (половина - от нуля), den > 0.
+ * Симметрично: div_round(-x, d) == -div_round(x, d), поэтому направление
+ * вращения не даёт систематического смещения. */
 static int64_t pc_sync_div_round(int64_t num, int64_t den)
 {
     return (num >= 0)
@@ -75,28 +80,38 @@ uint32_t pc_sync_compensate_udeg(pc_head_sync_t *st,
                 d_udeg += FULL_TURN_UDEG;
             }
 
-            /* Скорость в мкград/мкс, умноженная на 2^16. */
-            const int64_t omega = pc_sync_div_round(
-                d_udeg << 16, dt_us);
-            
-            int32_t alpha{k > 0 ? (1ULL << 16) / k : (1 << 16)};
-             if (!init) {
-                state = omega;
-                init = true;
+            /* Скорость в мкград/мкс, умноженная на 2^16 (Q16.16).
+             * |d_udeg| <= 1.8e8, поэтому |d_udeg * 2^16| <= 1.2e13; умножение
+             * вместо d_udeg << 16 - сдвиг отрицательного числа в C99 - UB.
+             * |omega_q16| <= 1.8e8 * 2^16 / 500 = 2.4e10 не помещается в int32. */
+            const int64_t omega_q16 = pc_sync_div_round(
+                d_udeg * PC_SYNC_OMEGA_SCALE, dt_us);
+
+            /* MMA: omega_mean += (omega - omega_mean) / n, n = min(count, k).
+             * Пока интервалов меньше k, это точное кумулятивное среднее, а не
+             * затравка единственным (шумным) интервалом. Деление на n вместо
+             * умножения на alpha_q16 = 2^16 / k: alpha = 1/k точно при любом k, а не
+             * только при k = 2^m. |omega_q16 - omega_mean_q16| <= 4.8e10. */
+            if (st->omega_count < k) {
+                ++st->omega_count;
+            }
+            if (st->omega_count == 1U) {
+                st->omega_mean_q16 = omega_q16;
             } else {
-                int64_t diff = static_cast<int64_t>(omega) - st->omega_mean_q16;
-                st->omega_mean_q16 += static_cast<int32_t>((diff * alpha + (1 << 15)) >> 16);
+                st->omega_mean_q16 += pc_sync_div_round(
+                    omega_q16 - st->omega_mean_q16, (int64_t)st->omega_count);
             }
 
             int64_t corr;
             if (k == 1U) {
-                /* Исходный расчёт без округления скорости. */
+                /* Исходный расчёт без округления скорости;
+                 * |d_udeg * age_us| <= 1.8e8 * 20000 = 3.6e12. */
                 corr = pc_sync_div_round(d_udeg * (int64_t)age_us, dt_us);
             } else {
-
-                /* Делим до умножения, чтобы не переполнить int64_t. */
-                corr = (st->omega_mean_q16 >> 16) * (int64_t)age_us +
-                       (sum & (2 << 16 - 1)) * (int64_t)age_us) >> 16;
+                /* |omega_mean_q16 * age_us| <= 2.4e10 * 20000 = 4.8e14 << 9.2e18:
+                 * делить до умножения не нужно, округление - одно, в конце. */
+                corr = pc_sync_div_round(st->omega_mean_q16 * (int64_t)age_us,
+                                         PC_SYNC_OMEGA_SCALE);
             }
 
             int64_t sync = ((int64_t)raw_udeg + corr) % FULL_TURN_UDEG;
